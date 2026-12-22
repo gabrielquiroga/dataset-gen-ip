@@ -6,7 +6,10 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple, Union
 
 import torch
+from torch_geometric.nn import TransformerConv
 import torch.nn as nn
+
+from uav_ip.icil.geometry import get_uav_keypoints, invert_se3
 
 
 # ============================================================================
@@ -14,37 +17,39 @@ import torch.nn as nn
 # ============================================================================
 
 class SinusoidalPosEmb3D(nn.Module):
-    """
-    Codificación posicional sinusoidal 3D para coordenadas o desplazamientos
-    relativos en metros reales (s = 1.0).
-
-    Aplica internamente el factor `scale` (por defecto 0.1) antes de proyectar
-    en las bandas de frecuencia para evitar aliasing geométrico en el rango
-    del sensor LiDAR (R <= 10.0 m).
+    r"""
+    Codificación posicional de Fourier 3D estilo NeRF / Instant Policy (§3.2, Apéndice A):
+      e(\Delta p) = [sin(2^0 \pi s \Delta p), cos(2^0 \pi s \Delta p), ...,
+                     sin(2^{F-1} \pi s \Delta p), cos(2^{F-1} \pi s \Delta p)]
+    Con `scale=0.1` y `num_freqs=10` sobre desplazamientos en metros (s = 1.0):
+      - k=0 cubre semiperíodo de 10.0 m (sin aliasing en el alcance LiDAR R <= 10 m).
+      - k=9 alcanza resolución de ~1.95 cm (vigas de 10 cm, keypoints de 25 cm, difusión).
+    Si `dim` es None retorna exactamente `6 * num_freqs` dimensiones sin parámetros;
+    si `dim` se especifica, proyecta linealmente a `dim`.
     """
 
     def __init__(
         self,
-        dim: int = 128,
+        dim: Optional[int] = None,
         scale: float = 0.1,
-        max_period: float = 10000.0,
+        num_freqs: int = 10,
     ) -> None:
         super().__init__()
-        if dim < 6:
-            raise ValueError(f"dim debe ser >= 6, recibido: {dim}")
-        self.dim = int(dim)
+        if num_freqs < 1:
+            raise ValueError(f"num_freqs debe ser >= 1, recibido: {num_freqs}")
+        self.num_freqs = int(num_freqs)
         self.scale = float(scale)
-        self.max_period = float(max_period)
+        self.raw_dim = 6 * self.num_freqs
+        
+        freqs = (2.0 ** torch.arange(self.num_freqs, dtype=torch.float32)) * math.pi
+        self.register_buffer("freqs", freqs, persistent=False)
 
-        # Dividimos la dimensión equitativamente entre los 3 ejes (x, y, z)
-        self.dim_per_axis = (self.dim // 6) * 2
-        self.pad_dim = self.dim - 3 * self.dim_per_axis
-
-        half_axis = self.dim_per_axis // 2
-        exponent = -math.log(self.max_period) * torch.arange(
-            half_axis, dtype=torch.float32
-        ) / max(half_axis, 1)
-        self.register_buffer("freqs", torch.exp(exponent), persistent=False)
+        if dim is not None:
+            self.out_dim = int(dim)
+            self.proj: Optional[nn.Linear] = nn.Linear(self.raw_dim, self.out_dim)
+        else:
+            self.out_dim = self.raw_dim
+            self.proj = None
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         """
@@ -58,18 +63,10 @@ class SinusoidalPosEmb3D(nn.Module):
 
         # Escalado interno para evitar aliasing periódico
         scaled = coords * self.scale  # (..., 3)
-        # (..., 3, 1) * (half_axis,) -> (..., 3, half_axis)
         angles = scaled.unsqueeze(-1) * self.freqs.to(dtype=coords.dtype, device=coords.device)
-        emb_axes = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)  # (..., 3, dim_per_axis)
-        emb = emb_axes.flatten(start_dim=-2)  # (..., 3 * dim_per_axis)
-
-        if self.pad_dim > 0:
-            pad = torch.zeros(
-                (*coords.shape[:-1], self.pad_dim),
-                dtype=coords.dtype,
-                device=coords.device,
-            )
-            emb = torch.cat([emb, pad], dim=-1)
+        emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1).flatten(start_dim=-2)
+        if self.proj is not None:
+            return self.proj(emb)
         return emb
 
 
@@ -200,6 +197,7 @@ class SetAbstractionLayer(nn.Module):
         num_centroids: int,
         k_neighbors: int = 16,
         pos_scale: float = 0.1,
+        num_freqs: int = 10
     ) -> None:
         super().__init__()
         self.in_channels = int(in_channels)
@@ -207,8 +205,8 @@ class SetAbstractionLayer(nn.Module):
         self.num_centroids = int(num_centroids)
         self.k_neighbors = int(k_neighbors)
 
-        self.pos_emb = SinusoidalPosEmb3D(dim=out_channels, scale=pos_scale)
-        mlp_in = out_channels + 3 + self.in_channels
+        self.pos_emb = SinusoidalPosEmb3D(dim=None, scale=pos_scale, num_freqs=num_freqs)
+        mlp_in = self.pos_emb.out_dim + 3 + self.in_channels
         self.mlp = nn.Sequential(
             nn.Linear(mlp_in, out_channels),
             nn.LayerNorm(out_channels),
@@ -254,12 +252,11 @@ class SetAbstractionLayer(nn.Module):
 
 
 class SceneEncoderPhi(nn.Module):
-    """
-    Encoder Geométrico Local de Escena \phi_e.
+    r"""
+    Encoder Geométrico Local de Escena \phi_e (estrictamente invariante a traslación).
     Comprime una nube LiDAR egocéntrica (B, 2048, 3) en M centroides 3D y
-    sus descriptores geométricos (B, M, d_model).
+    sus descriptores puramente locales (B, M, d_model).
     """
-
     def __init__(
         self,
         num_centroids: int = 32,
@@ -268,6 +265,7 @@ class SceneEncoderPhi(nn.Module):
         k_stage1: int = 16,
         k_stage2: int = 16,
         pos_scale: float = 0.1,
+        num_freqs: int = 10,
     ) -> None:
         super().__init__()
         self.num_centroids = int(num_centroids)
@@ -276,7 +274,7 @@ class SceneEncoderPhi(nn.Module):
         self.k_stage1 = int(k_stage1)
         self.k_stage2 = int(k_stage2)
         self.pos_scale = float(pos_scale)
-
+        self.num_freqs = int(num_freqs)
         mid_dim = max(self.d_model // 2, 32)
         self.sa1 = SetAbstractionLayer(
             in_channels=0,
@@ -284,6 +282,7 @@ class SceneEncoderPhi(nn.Module):
             num_centroids=self.num_mid_points,
             k_neighbors=self.k_stage1,
             pos_scale=self.pos_scale,
+            num_freqs=self.num_freqs,
         )
         self.sa2 = SetAbstractionLayer(
             in_channels=mid_dim,
@@ -291,10 +290,10 @@ class SceneEncoderPhi(nn.Module):
             num_centroids=self.num_centroids,
             k_neighbors=self.k_stage2,
             pos_scale=self.pos_scale,
+            num_freqs=self.num_freqs,
         )
-        self.centroid_pos_emb = SinusoidalPosEmb3D(dim=self.d_model, scale=self.pos_scale)
         self.out_proj = nn.Sequential(
-            nn.Linear(self.d_model * 2, self.d_model),
+            nn.Linear(self.d_model, self.d_model),
             nn.LayerNorm(self.d_model),
             nn.GELU(),
             nn.Linear(self.d_model, self.d_model),
@@ -316,13 +315,11 @@ class SceneEncoderPhi(nn.Module):
         """
         if deterministic_fps is None:
             deterministic_fps = not self.training
-
         mid_xyz, mid_feats = self.sa1(cloud, feats=None, deterministic_fps=deterministic_fps)
         centroids, local_feats = self.sa2(
             mid_xyz, feats=mid_feats, deterministic_fps=deterministic_fps
         )
-        pos_feats = self.centroid_pos_emb(centroids)
-        features = self.out_proj(torch.cat([local_feats, pos_feats], dim=-1))
+        features = self.out_proj(local_feats)
         return centroids, features
 
 
@@ -331,7 +328,7 @@ class SceneEncoderPhi(nn.Module):
 # ============================================================================
 
 class OccupancyDecoderPsi(nn.Module):
-    """
+    r"""
     Decoder de ocupancia implícita \psi_e para pre-entrenar \phi_e.
     Para cada punto query 3D q \in R^3, interpola/agrega los k centroides más
     cercanos ponderados por su desplazamiento relativo codificado en Fourier.
@@ -342,13 +339,14 @@ class OccupancyDecoderPsi(nn.Module):
         d_model: int = 128,
         k_neighbors: int = 4,
         pos_scale: float = 0.1,
+        num_freqs: int = 10,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.k_neighbors = int(k_neighbors)
-        self.pos_emb = SinusoidalPosEmb3D(dim=self.d_model, scale=pos_scale)
+        self.pos_emb = SinusoidalPosEmb3D(dim=None, scale=pos_scale, num_freqs=num_freqs)
 
-        in_dim = self.d_model * 2 + 4  # feat_j + pos_emb(c_j - q) + (c_j - q) + ||c_j - q||
+        in_dim = self.d_model + self.pos_emb.out_dim + 4
         self.neighbor_mlp = nn.Sequential(
             nn.Linear(in_dim, self.d_model),
             nn.LayerNorm(self.d_model),
@@ -455,11 +453,40 @@ def _sample_primitive_points(
         z = (R + r * torch.cos(v)) * torch.sin(u)
         return torch.stack([x, y, z], dim=-1)
 
-    # Landing pad (2.0m x 2.0m x 0.10m)
-    x = torch.empty(n_pts, device=device).uniform_(-1.0, 1.0)
-    y = torch.empty(n_pts, device=device).uniform_(-1.0, 1.0)
-    z = torch.empty(n_pts, device=device).uniform_(-0.05, 0.05)
-    return torch.stack([x, y, z], dim=-1)
+    # Landing pad (2.0m x 2.0m x 0.10m): cara superior (+Z) y 4 bordes laterales
+    # Proporciones de área idénticas a synthetic_lidar.generate_canonical_landing_pad:
+    # cara superior = 4.0 m^2, 4 laterales = 0.8 m^2 (total 4.8 m^2)
+    n_top = int(round(n_pts * (4.0 / 4.8)))
+    n_sides = max(0, n_pts - n_top)
+    n_s = n_sides // 4
+    rem_s = n_sides - 3 * n_s
+
+    top = torch.stack([
+        torch.empty(n_top, device=device).uniform_(-1.0, 1.0),
+        torch.empty(n_top, device=device).uniform_(-1.0, 1.0),
+        torch.full((n_top,), 0.05, device=device),
+    ], dim=-1)
+    s_px = torch.stack([
+        torch.full((n_s,), 1.0, device=device),
+        torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
+        torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
+    ], dim=-1)
+    s_nx = torch.stack([
+        torch.full((n_s,), -1.0, device=device),
+        torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
+        torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
+    ], dim=-1)
+    s_py = torch.stack([
+        torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
+        torch.full((n_s,), 1.0, device=device),
+        torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
+    ], dim=-1)
+    s_ny = torch.stack([
+        torch.empty(rem_s, device=device).uniform_(-1.0, 1.0),
+        torch.full((rem_s,), -1.0, device=device),
+        torch.empty(rem_s, device=device).uniform_(-0.05, 0.05),
+    ], dim=-1)
+    return torch.cat([top, s_px, s_nx, s_py, s_ny], dim=0)
 
 
 @torch.no_grad()
@@ -472,7 +499,7 @@ def sample_synthetic_occupancy_batch(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Genera un lote de escenas 3D sintéticas en metros reales (s = 1.0) con
-    múltiples obstáculos del dominio UAV y puntos query etiquetados por ocupancia.
+    1 a 4 obstáculos del dominio UAV en radio <= 8.5 m y puntos query etiquetados.
 
     Returns:
         clouds: (B, num_cloud_points, 3) nube LiDAR de entrada.
@@ -482,15 +509,17 @@ def sample_synthetic_occupancy_batch(
     if device is None:
         device = torch.device("cpu")
 
-    dense_pts_per_obj = 1024
-    num_objs = 4
+    dense_total = max(4096, num_cloud_points * 2)
     clouds_list = []
     queries_list = []
     labels_list = []
 
     for _ in range(batch_size):
+        num_objs = int(torch.randint(1, 5, (1,)).item())
+        dense_pts_per_obj = math.ceil(dense_total / num_objs)
+
         scene_chunks = []
-        for obj_idx in range(num_objs):
+        for _ in range(num_objs):
             prim_type = int(torch.randint(0, 4, (1,), device=device).item())
             pts = _sample_primitive_points(prim_type, dense_pts_per_obj, device=device)
 
@@ -498,23 +527,26 @@ def sample_synthetic_occupancy_batch(
             c, s = math.cos(yaw), math.sin(yaw)
             rot = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], device=device)
 
-            tx = float(torch.empty(1, device=device).uniform_(-5.5, 5.5).item())
-            ty = float(torch.empty(1, device=device).uniform_(-5.5, 5.5).item())
-            tz = float(torch.empty(1, device=device).uniform_(-1.2, 1.8).item())
+            # Posición aleatoria uniforme en disco de radio 8.5 m y altura [-2.4, 2.0] m
+            r_xy = 8.5 * math.sqrt(float(torch.rand(1, device=device).item()))
+            ang_xy = float(torch.empty(1, device=device).uniform_(0.0, 2.0 * math.pi).item())
+            tx = r_xy * math.cos(ang_xy)
+            ty = r_xy * math.sin(ang_xy)
+            tz = float(torch.empty(1, device=device).uniform_(-2.4, 2.0).item())
             trans = torch.tensor([tx, ty, tz], device=device)
 
             scene_chunks.append(pts @ rot.T + trans)
 
-        dense_surface = torch.cat(scene_chunks, dim=0)  # (4096, 3)
+        dense_surface = torch.cat(scene_chunks, dim=0)  # (>= dense_total, 3)
 
-        # Submuestreo aleatorio uniforme a 2048 puntos para la nube observada
+        # Submuestreo aleatorio uniforme a `num_cloud_points` puntos para la nube observada
         perm = torch.randperm(dense_surface.shape[0], device=device)[:num_cloud_points]
         cloud = dense_surface[perm]
 
         # Muestreo balanceado de queries:
         # - 50% cerca de la superficie (sigma = 0.025 m -> ocupados)
         # - 25% en cáscara intermedia (sigma = 0.25 m -> borde libre/ocupado)
-        # - 25% uniforme en el volumen [-6, 6] x [-6, 6] x [-1.8, 2.5] m
+        # - 25% uniforme en el volumen [-9, 9] x [-9, 9] x [-2.8, 2.6] m
         q_pos_n = num_queries // 2
         q_shell_n = num_queries // 4
         q_free_n = num_queries - q_pos_n - q_shell_n
@@ -526,9 +558,9 @@ def sample_synthetic_occupancy_batch(
         q_shell = dense_surface[idx_shell] + torch.randn(q_shell_n, 3, device=device) * 0.25
 
         q_free = torch.stack([
-            torch.empty(q_free_n, device=device).uniform_(-6.0, 6.0),
-            torch.empty(q_free_n, device=device).uniform_(-6.0, 6.0),
-            torch.empty(q_free_n, device=device).uniform_(-1.8, 2.5),
+            torch.empty(q_free_n, device=device).uniform_(-9.0, 9.0),
+            torch.empty(q_free_n, device=device).uniform_(-9.0, 9.0),
+            torch.empty(q_free_n, device=device).uniform_(-2.8, 2.6),
         ], dim=-1)
 
         queries = torch.cat([q_pos, q_shell, q_free], dim=0)  # (Q, 3)
@@ -569,6 +601,7 @@ def load_pretrained_scene_encoder(
         k_stage1=int(ckpt.get("k_stage1", 16)),
         k_stage2=int(ckpt.get("k_stage2", 16)),
         pos_scale=float(ckpt.get("pos_scale", 0.1)),
+        num_freqs=int(ckpt.get("num_freqs", 10))
     )
     encoder.load_state_dict(ckpt["model_state_dict"])
     if device is not None:

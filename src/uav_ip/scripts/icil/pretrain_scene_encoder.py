@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # src/uav_ip/scripts/icil/pretrain_scene_encoder.py
-"""
+r"""
 Pre-entrenamiento autosupervisado de SceneEncoderPhi (\phi_e) mediante
 predicción de ocupancia 3D implícita con OccupancyDecoderPsi (\psi_e).
 
@@ -43,6 +43,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--k-stage1", type=int, default=16, help="Vecinos k-NN en nivel 1.")
     parser.add_argument("--k-stage2", type=int, default=16, help="Vecinos k-NN en nivel 2.")
     parser.add_argument("--pos-scale", type=float, default=0.1, help="Escala interna en SinusoidalPosEmb3D.")
+    parser.add_argument("--num-freqs", type=int, default=10, help="Número de octavas diádicas en SinusoidalPosEmb3D.")
     parser.add_argument("--num-queries", type=int, default=1024, help="Puntos query 3D por escena.")
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate para AdamW.")
     parser.add_argument(
@@ -72,12 +73,14 @@ def main() -> None:
         k_stage1=args.k_stage1,
         k_stage2=args.k_stage2,
         pos_scale=args.pos_scale,
+        num_freqs=args.num_freqs,
     ).to(device)
 
     decoder = OccupancyDecoderPsi(
         d_model=args.d_model,
         k_neighbors=4,
         pos_scale=args.pos_scale,
+        num_freqs=args.num_freqs,
     ).to(device)
 
     params = list(encoder.parameters()) + list(decoder.parameters())
@@ -105,7 +108,7 @@ def main() -> None:
 
     print(
         f"[Pretrain SceneEncoderPhi] device={device} | M={args.num_centroids} | "
-        f"d_model={args.d_model} | pos_scale={args.pos_scale}"
+        f"d_model={args.d_model} | pos_scale={args.pos_scale} | num_freqs={args.num_freqs}"
     )
 
     for epoch in range(1, args.epochs + 1):
@@ -171,6 +174,7 @@ def main() -> None:
                     "k_stage1": args.k_stage1,
                     "k_stage2": args.k_stage2,
                     "pos_scale": args.pos_scale,
+                    "num_freqs": args.num_freqs,
                     "val_accuracy": best_val_acc,
                     "val_loss": best_val_loss,
                     "epoch": epoch,

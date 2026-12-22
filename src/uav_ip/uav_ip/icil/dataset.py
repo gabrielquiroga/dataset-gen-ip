@@ -243,6 +243,7 @@ class InContextDataset(Dataset):
         deterministic_demos: Optional[bool] = None,
         max_tasks: Optional[int] = None,
         max_cached_episodes: int = 200,
+        flight_state_flip_prob: float = 0.0,
     ) -> None:
         super().__init__()
         self.dataset_root = Path(dataset_root)
@@ -256,6 +257,7 @@ class InContextDataset(Dataset):
         self.tube_decay = float(tube_decay)
         self.deterministic_demos = (split != "train") if deterministic_demos is None else bool(deterministic_demos)
         self.max_cached_episodes = max(8, int(max_cached_episodes))
+        self.flight_state_flip_prob = float(flight_state_flip_prob)
 
         all_tasks = load_split_tasks(self.dataset_root, split)
         self.task_ids = all_tasks[: int(max_tasks)] if max_tasks is not None else all_tasks
@@ -455,6 +457,10 @@ class InContextDataset(Dataset):
         demo_vel_flu = torch.stack([self.episodes[d]["demo_vel_flu"] for d in demo_ep_indices], dim=0)
         demo_flight_state = torch.stack([self.episodes[d]["demo_flight_state"] for d in demo_ep_indices], dim=0)
         demo_mask = torch.stack([self.episodes[d]["demo_mask"] for d in demo_ep_indices], dim=0)
+
+        if self.flight_state_flip_prob > 0.0 and self.split == "train":
+            if float(torch.rand(1).item()) < self.flight_state_flip_prob:
+                live_flight_state = 1.0 - live_flight_state
 
         return {
             "live_cloud": live_cloud,
