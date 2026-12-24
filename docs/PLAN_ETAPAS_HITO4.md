@@ -28,8 +28,8 @@
 | :---: | :--- | :--- | :--- | :---: |
 | **1** | Geometría $SE(3)$ 4-DoF, Keypoints, Flow y SVD | `src/uav_ip/uav_ip/icil/geometry.py`, `src/uav_ip/test/icil/test_geometry.py` | Round-trips `< 1e-5`, SVD 4-DoF exacto `< 1e-5`, invarianza $SE(3)$ | ✅ Completada |
 | **2** | Cargador de Dataset, Splits JSON y Batching | `src/uav_ip/uav_ip/icil/dataset.py`, `src/uav_ip/test/icil/test_dataset.py` | Splits disjuntos JSON cargados, formas exactas, 0 NaNs, cotas medidas | ✅ Completada |
-| **3** | Encoder de Escena $\phi_e$ + Pre-entrenamiento Ocupancia 3D | `src/uav_ip/uav_ip/icil/scene_encoder.py`, `src/uav_ip/scripts/icil/pretrain_scene_encoder.py`, `src/uav_ip/test/icil/test_scene_encoder.py` | Acc. validación > 90% en primitivas 3D + `checkpoints/scene_encoder.pt` | ✅ Completada (`92.79% val_acc`) |
-| **4** | Grafo Local $\sigma$ (Escena Congelada + Estado UAV) | `src/uav_ip/uav_ip/icil/scene_encoder.py`, `src/uav_ip/test/icil/test_scene_encoder.py` | Forward/backward `(B, 6, d_model)` OK; $\phi_e$ congelado, $\sigma$ con gradientes | ⏳ Pendiente |
+| **3** | Encoder de Escena $\phi_e$ + Pre-entrenamiento Ocupancia 3D | `src/uav_ip/uav_ip/icil/scene_encoder.py`, `src/uav_ip/scripts/icil/pretrain_scene_encoder.py`, `src/uav_ip/test/icil/test_scene_encoder.py` | Acc. validación > 90% + invarianza traslacional + `checkpoints/scene_encoder.pt` | ✅ Completada (`99.09% val_acc`) |
+| **4** | Grafo Local Heterogéneo $\sigma$ (Escena Congelada + Estado UAV) | `src/uav_ip/uav_ip/icil/scene_encoder.py`, `src/uav_ip/test/icil/test_scene_encoder.py` | Forward/backward `(B, 6, d_model)` + acciones imaginadas; $\phi_e$ congelado, $\sigma$ con gradientes | ✅ Completada (`12 passed`) |
 | **5** | Red de Política ($\varphi \to \psi$), Difusión DDPM/DDIM y Test Dorado | `src/uav_ip/uav_ip/icil/policy_net.py`, `src/uav_ip/test/icil/test_policy_net.py` | Overfit en 1 episodio + Test Context-Swap lateral invertido exitoso | ⏳ Pendiente |
 | **6** | Evaluador en Lazo Cerrado Cinemático + PCHIP 50 Hz | `src/uav_ip/uav_ip/icil/rollout_eval.py`, `src/uav_ip/test/icil/test_rollout_eval.py` | Oráculo `accepted` (`ADE=0.0`) + rollout del modelo overfiteado exitoso | ⏳ Pendiente |
 | **7** | Entrenamiento Completo (Kin + Co-FT SITL), Ablaciones y Piloto ROS 2 | `src/uav_ip/scripts/icil/train_policy.py`, `src/uav_ip/uav_ip/icil/instant_policy_pilot.py` | Val `Success >= 70%`, tabla de ablaciones (Tarea 4.5) y vuelo SITL | ⏳ Pendiente |
@@ -290,69 +290,77 @@ def test_svd_4dof_se3_equivariance() -> None:
 **Estado actual en código:** Implementado y verificado por el usuario en `~/venv_ip` en `src/uav_ip/uav_ip/icil/scene_encoder.py`, `src/uav_ip/scripts/icil/pretrain_scene_encoder.py` y `src/uav_ip/test/icil/test_scene_encoder.py`.
 
 **Componentes:**
-1. `SinusoidalPosEmb3D(dim, scale=0.1)` (codificación de Fourier 3D para desplazamientos relativos $\Delta\mathbf{x} \in \mathbb{R}^3$ en metros, aplicando internamente el factor `scale=0.1` para evitar aliasing periódico sin alterar coordenadas geométricas).
-2. Utilidades FPS (*Farthest Point Sampling*) + $k$-NN local (PyTorch puro o `torch_cluster` si disponible en `~/venv_ip`, verificando disponibilidad al iniciar la etapa) sobre la **nube completa** de 2048 puntos (sin recorte en $Z$).
-3. `SceneEncoderPhi` ($\phi_e$):
-   - Arquitectura tipo PointNet++ Set Abstraction (2 niveles jerárquicos de agrupación local FPS + MLP + max-pooling):
+1. `SinusoidalPosEmb3D(dim=None, scale=0.1, num_freqs=10)`: codificación de Fourier 3D diádica estilo NeRF / *Instant Policy* (§3.2 y Apéndice A): $[\sin(2^k \pi \cdot s_{\text{emb}} \Delta\mathbf{p}), \cos(2^k \pi \cdot s_{\text{emb}} \Delta\mathbf{p})]_{k=0}^{9}$ (`60` dims puras si `dim=None`, o proyectadas a `dim`), cubriendo desde semiperíodo $10.0\text{ m}$ ($k=0$, sin aliasing en el alcance LiDAR) hasta $1.95\text{ cm}$ ($k=9$, alta resolución sub-métrica).
+2. Utilidades FPS (*Farthest Point Sampling*) + $k$-NN local en PyTorch puro sobre la **nube completa** de 2048 puntos (sin recorte en $Z$).
+3. `SceneEncoderPhi` ($\phi_e$, **estrictamente invariante a traslación**):
+   - Arquitectura tipo PointNet++ Set Abstraction (2 niveles jerárquicos de agrupación local FPS + MLP + max-pooling sin inyectar coordenadas absolutas de centroides):
      - Entrada: nube `(B, 2048, 3)`.
-     - Salida: `centroids` `(B, M, 3)` y `features` `(B, M, d_model)` (con $M \in \{16, 32, 64\}$ configurable).
+     - Salida: `centroids` `(B, M, 3)` y descriptores puramente locales `features` `(B, M, d_model)` (con $M \in \{16, 32, 64\}$ configurable).
 4. `OccupancyDecoderPsi` ($\psi_e$, solo para pre-entrenamiento):
    - Recibe `centroids`, `features` y puntos query 3D `q_pts` `(B, Q, 3)`.
    - Interpola / agrega features de los $k$ centroides más cercanos ponderados por `SinusoidalPosEmb3D(q_pts - c_j)` y pasa por un MLP residual para predecir probabilidad de ocupancia `logit` `(B, Q, 1)`.
-5. Generador de primitivas 3D sintéticas (`pole`, `square_gate`, `circular_gate`, `landing_pad`, suelo $z=0$ y combinaciones de 2–4 objetos con rotación/traslación aleatoria en escala física $s=1.0$ en metros) + muestreo balanceado de puntos query dentro/cerca/lejos de la superficie (`BCEWithLogitsLoss`).
+5. Generador de primitivas 3D sintéticas (`pole`, `square_gate`, `circular_gate`, `landing_pad` muestreado en cara superior y 4 laterales; combinaciones de 1–4 objetos en radio $\le 8.5\text{ m}$ y $z \in [-2.4, 2.0]\text{ m}$ en escala física $s=1.0$) + muestreo balanceado de puntos query (`BCEWithLogitsLoss`).
 
 **Verificación rápida Etapa 3:**
-- Entrenar $\phi_e + \psi_e$ en `pretrain_scene_encoder.py` hasta superar **90% de accuracy** en validación de ocupancia.
-- Guardar `checkpoints/scene_encoder.pt` incluyendo hiperparámetros (`M`, `d_model`).
-- **Métricas empíricas medidas (`epochs=25`, `steps_per_epoch=40`, `CPU`, `M=32`, `d_model=128`, `pos_scale=0.1`):**
-  - `best_val_acc = 92.79%` (alcanzado en época 24; supera el umbral objetivo de `90%`).
-  - `best_val_loss = 0.1791` (con `train_acc = 92.49%` vs `val_acc = 92.75%` en época 25, sin sobreajuste).
-  - Tests unitarios: `7 passed` en `~/venv_ip` (`test_scene_encoder.py`).
+- Entrenar $\phi_e + \psi_e$ en `pretrain_scene_encoder.py` hasta superar **90% de accuracy** en validación de ocupancia y verificar invarianza traslacional estricta de $\phi_e$ (`< 1e-4`).
+- Guardar `checkpoints/scene_encoder.pt` incluyendo hiperparámetros (`M`, `d_model`, `pos_scale`, `num_freqs`) y su historial en `checkpoints/scene_encoder_history.csv`.
+- **Métricas empíricas medidas (`epochs=25`, `steps_per_epoch=40`, `CPU`, `M=32`, `d_model=128`, `pos_scale=0.1`, `num_freqs=10`):**
+  - Tras alinear el espectro a Fourier NeRF diádico y eliminar `centroid_pos_emb` (commit `b266786`), el desempeño saltó de `92.79%` (`val_loss=0.1791`) a **`best_val_acc = 99.09%`** y **`best_val_loss = 0.0264`** (épocas 23–25, con `train_acc = 98.95%` vs `val_acc = 99.08%`, sin sobreajuste).
 
 ---
 
-### Etapa 4 — Grafo Local $\sigma$: Fusión Escena Congelada + Estado UAV
+### Etapa 4 — Grafo Local Heterogéneo $\sigma$: Fusión Escena Congelada + Estado UAV
 
-**Objetivo:** Completar la segunda mitad de `src/uav_ip/uav_ip/icil/scene_encoder.py` implementando `LocalStateEncoderSigma` ($\sigma$), que conecta los $M$ centroides geométricos congelados de $\phi_e$ con los 6 keypoints canónicos del UAV.
+**Objetivo:** Completar la segunda mitad de `src/uav_ip/uav_ip/icil/scene_encoder.py` implementando `_HeteroSigmaLayer` y `LocalStateEncoderSigma` ($\sigma$), que conecta los $M$ centroides geométricos congelados de $\phi_e$ con los 6 keypoints canónicos del UAV mediante un grafo heterogéneo con pesos separados por tipo de arista (*Instant Policy*, Fig. 2 izq., Apéndices C y H).
+
+**Estado actual en código:** Implementado y verificado por el usuario en `~/venv_ip` en `src/uav_ip/uav_ip/icil/scene_encoder.py` y `src/uav_ip/test/icil/test_scene_encoder.py` (`12 passed`).
 
 **Contrato de `LocalStateEncoderSigma`:**
-- Entradas:
+- Entradas de `forward`:
   - `scene_centroids`: `(B, M, 3)` y `scene_feats`: `(B, M, d_model)` (de $\phi_e$ congelado en `eval()` y `torch.no_grad()`).
-  - `vel_flu`: `(B, 3)`
-  - `flight_state`: `(B, 1)`
-- Arquitectura:
-  1. Embebe el estado propio del UAV (`vel_flu`, `flight_state`) junto al identificador aprendible de cada uno de los 6 keypoints canónicos `node_emb` (`nn.Embedding(6, d_model)`).
-  2. Construye un grafo bipartito $M \to 6$ conectado mediante `torch_geometric.nn.TransformerConv` donde `edge_attr = SinusoidalPosEmb3D(p_kp_j - p_centroid_i)`.
-  3. Residual + LayerNorm $\to$ salida `(B, 6, d_model)`.
-- Provee también un helper para evaluar batches de demos `(B, N_demos, L, 2048, 3)` de manera eficiente.
+  - `vel_flu`: `(B, 3)` y `flight_state`: `(B, 1)`.
+- Arquitectura (`_HeteroSigmaLayer`, 2 capas con `torch_geometric.nn.TransformerConv`, `beta=True`, `edge_dim=60`):
+  1. Inicializa los 6 keypoints canónicos combinando `kp_id_emb` (`nn.Embedding(6, d_model)`), `kp_pos_proj(SinusoidalPosEmb3D(kp_xyz))` y `state_mlp([vel_flu, flight_state])`.
+  2. Paso de mensajes heterogéneo con pesos independientes y atributos de arista `SinusoidalPosEmb3D(p_dst - p_src)` (`60` dims NeRF):
+     - `('scene', 'to', 'scene')`: $k$-NN espacial ($k=8$) en capas intermedias (`update_scene=True` salvo en la capa final para no dejar pesos sin gradiente).
+     - `('scene', 'to', 'uav')`: grafo bipartito completo $M \to 6$.
+     - `('uav', 'to', 'uav')`: grafo completo dirigido $6 \to 6$ sin auto-lazos ($30$ aristas).
+  3. Suma de mensajes hacia `uav` + residual + `LayerNorm` + FFN $\to$ salida `(B, 6, d_model)`.
+- Helpers integrados:
+  - `encode_observation(scene_encoder, cloud, vel_flu, flight_state) -> (kp_feats, centroids, scene_feats)`.
+  - `encode_demo_sequence(scene_encoder, demo_clouds, demo_vel_flu, demo_flight_state, demo_mask=None, chunk_size=64) -> (B, N_demos, L, 6, d_model)` (saltea padding `False` dejando ceros exactos).
+  - `encode_imagined_actions(scene_centroids, scene_feats, action_cum_se3, action_vel_flu, action_flight_state) -> (B, T, 6, d_model)` (proyecta centroides al marco Horizontal FLU de cada pose futura candidata mediante $T_{EA}^{-1} \mathbf{c}_i$, preparando $\sigma(\mathcal{G}_l^a)$ según Ec. 6 de *Instant Policy*).
 
 **Verificación rápida Etapa 4:**
-- Ejecutar forward + backward con pérdida dummy sobre un batch real de Etapa 2.
-- Verificar explícitamente que todos los parámetros de $\phi_e$ mantienen `requires_grad == False` y `.grad is None`, mientras todos los parámetros de $\sigma$ reciben gradientes finitos no nulos.
+- Tests unitarios e integración con batch real de `InContextDataset` + `checkpoints/scene_encoder.pt` (`test_scene_encoder.py`, `12 passed`).
+- Verificado que el 100% de parámetros de $\phi_e$ mantienen `requires_grad == False` y `.grad is None`, mientras el 100% de parámetros de $\sigma$ (`conv_s2s`, `conv_s2u`, `conv_u2u`, etc.) reciben gradientes finitos no nulos.
 
 ---
 
 ### Etapa 5 — Red de Política ($\varphi \to \psi$), Difusión DDPM/DDIM y Test Dorado (`policy_net.py`)
 
-**Objetivo:** Implementar el núcleo In-Context Graph Diffusion siguiendo el paper *Instant Policy* (§3.2–3.4): grafo de contexto $\varphi$, grafo de denoising de acción $\psi$, entrenamiento DDPM sobre acciones incrementales desacopladas y muestreo rápido DDIM en $K$ pasos.
+**Objetivo:** Implementar el núcleo In-Context Graph Diffusion siguiendo el paper *Instant Policy* (§3.2–3.4, Apéndices B, C, E y H): grafo de contexto heterogéneo $\varphi$, grafo de denoising de acción $\psi$ con acciones imaginadas $\sigma(\mathcal{G}_l^a)$ (Ec. 6), entrenamiento DDPM con normalización independiente de flujo traslacional/rotacional y muestreo rápido DDIM en $K$ pasos.
 
 **Componentes:**
 1. **`ContextGraphPhi` ($\varphi$):**
    - Toma las $N_{\text{demos}} \times L$ observaciones pasadas por $\sigma$ (`(B, N_demos, L, 6, d_model)`), sus poses dentro de cada demostración y `demo_mask`.
-   - En cada demostración, construye aristas relativas entre keypoints dentro del mismo frame y entre keyframes consecutivos/cercanos usando posiciones transformadas por `T_rel = inv(T_l) @ T_{l'}` y `SinusoidalPosEmb3D`, propagando información con `TransformerConv` hacia un cuello de botella de demostración y agregando hacia los 6 nodos del estado actual `live`.
+   - Usa capas heterogéneas con **pesos separados por tipo de arista** (`TransformerConv`, Apéndice H):
+     - Aristas temporales intra-demo (`l <-> l+1`) e intra-frame (`6 <-> 6`) con posiciones relativas invariantes $SE(3)$ mediante `T_rel = inv(T_l) @ T_{l'}` y `SinusoidalPosEmb3D`.
+     - Aristas de atención cruzada `demo -> live` (sin restar coordenadas globales entre mundos distintos, emparejando puramente los embeddings $\sigma$ contextualizados hacia los 6 nodos `live` como cuello de botella).
    - Método `encode_context(...)` desacoplado para cachear las representaciones de las demos durante el rollout cerrado (Etapas 6 y 7).
 2. **`ActionDenoisingGraphPsi` ($\psi$):**
-   - Nodos: los 6 nodos `live` (con features $\sigma + \varphi$) + los $T \times 6$ nodos de acciones futuras ruidosas (cada uno en la pose acumulada ruidosa correspondiente $T_{\text{noisy}, k}$ proyectada al marco `live` actual).
+   - Nodos: los 6 nodos `live` (cuello de botella $\sigma + \varphi$) + los $T \times 6$ nodos de acciones futuras ruidosas inicializados mediante **`sigma.encode_imagined_actions(...)`** ($\sigma(\mathcal{G}_l^a)$, Ec. 6 del paper) para que cada pose candidata $T_{\text{noisy}, k}$ perciba directamente la escena 3D a su alrededor.
    - Condicionamiento en paso de difusión $t_{\text{diff}}$ (embedding sinusoidal) y en estado de vuelo ruidoso.
-   - Aristas espaciales y temporales (`TransformerConv` con `SinusoidalPosEmb3D(p_dst - p_src)`).
+   - Aristas heterogéneas con pesos separados (`live -> action`, `action_k <-> action_{k+1}`, `action_intra`) con `SinusoidalPosEmb3D(p_dst - p_src)` en el marco `live` actual.
    - Cabeza MLP con GELU prediciendo:
-     - Flujo traslacional $\Delta\hat{\mathbf{p}}_t$ `(B, T, 6, 3)`
-     - Flujo rotacional $\Delta\hat{\mathbf{p}}_r$ `(B, T, 6, 3)`
+     - Flujo traslacional normalizado $\Delta\hat{\mathbf{p}}_t$ `(B, T, 6, 3)`
+     - Flujo rotacional normalizado $\Delta\hat{\mathbf{p}}_r$ `(B, T, 6, 3)`
      - Logit de estado de vuelo $\hat{s}$ `(B, T, 1)` (promedio sobre los 6 nodos de cada paso $k$).
 3. **Difusión DDPM (entrenamiento) y DDIM (inferencia):**
    - Perturbación controlada de acciones incrementales $\delta T_k$ en espacio 4-DoF normalizado usando las cotas empíricas medidas en Etapa 2 (escala parametrizable por eje, base `[0.60, 0.60, 0.40, 0.50]` acorde a `sitl`/`kinematic` p99–max) $\to$ cálculo del flujo objetivo exacto mediante `geometry.compute_keypoint_flow`.
-   - Pérdida L1/MSE en flujo $[\Delta\mathbf{p}_t, \Delta\mathbf{p}_r]$ + BCE en `flight_state` respetando `action_valid_mask`.
-   - Muestreo DDIM en $K \in \{4, 8, 10\}$ pasos aplicando `geometry.apply_flow_and_svd` al final de cada paso sin clipping artificial.
+   - **Normalización independiente** de $\Delta\mathbf{p}_t$ y $\Delta\mathbf{p}_r$ a $[-1, 1]$ (Apéndice E, p. 17) antes de la pérdida L1/MSE para evitar que la traslación ($\sim 0.60\text{ m}$) opaque a la rotación ($\sim 0.12\text{ m}$ en punta de brazo de $0.25\text{ m}$), más BCE en `flight_state` respetando `action_valid_mask`.
+   - Muestreo DDIM en $K \in \{4, 8, 10\}$ pasos aplicando Ec. (4)–(5) y `geometry.align_keypoints_svd_4dof` sin clipping artificial.
+   - En entrenamiento: `AdamW` conservador + warmup + `clip_grad_norm` y soporte para dropout aleatorio de demos en `demo_mask` (Sec. 4, p. 6).
 
 **Verificación rápida Etapa 5 ("Test Dorado"):**
 1. **Overfit 1 episodio (~150–300 pasos):** Entrenar `policy_net` sobre las muestras de un solo episodio (`batch_size` pequeño en `~/venv_ip`) verificando caída limpia de loss y error de trayectoria predicha vs GT cercano a 0.
@@ -407,13 +415,14 @@ def test_svd_4dof_se3_equivariance() -> None:
     1. Tests unitarios separados por etapa en `src/uav_ip/test/icil/test_*.py` (`pytest.importorskip("torch")`).
     2. Hiperparámetros por defecto acordados y parametrizables para futura búsqueda de grilla: `M=32`, `L=10`, `T=8`, `action_stride=1`, `T_exec=4`, `N_demos=2`, `K=8`.
     3. Factor de escala `0.1` encapsulado exclusivamente dentro de `SinusoidalPosEmb3D(scale=0.1)` (Etapa 3); todo el pipeline de datos (`HeteroData`), sensores, `geometry.py` y evaluación operan en unidades físicas SI (`scale_factor=1.0`, metros y radianes).
-- **Etapa 2:** `src/uav_ip/uav_ip/icil/dataset.py` y `src/uav_ip/test/icil/test_dataset.py` implementados y verificados en `~/venv_ip` (con estadísticas de `sitl` y `kinematic` reportadas abajo).
+- **Etapa 2:** `src/uav_ip/uav_ip/icil/dataset.py` y `src/uav_ip/test/icil/test_dataset.py` implementados y verificados en `~/venv_ip` (con estadísticas de `sitl` y `kinematic` reportadas abajo). En commit `b266786` se añadió `flight_state_flip_prob` (Apéndice E de *Instant Policy*) para evitar sobreajuste del estado binario de vuelo.
   - Cotas físicas medidas de $\delta T_k$ (`train`, `stride=1`, `T=8`, `include_aug=True`, unidades SI $s=1.0$):
     - `sitl` (`78,723` pasos): `trans_norm` p99=`0.4481 m` / max=`0.5939 m` (`dx_max=0.5925 m`, `dy_max=0.5267 m`, `dz_max=0.3688 m`); `|dyaw|` p99=`0.2718 rad` ($\approx 15.57^\circ$) / max=`0.3435 rad` ($\approx 19.68^\circ$).
     - `kinematic` (`1,926,108` pasos): `trans_norm` p99=`0.2374 m` / max=`0.3969 m` (`dx_max=0.3653 m`, `dy_max=0.3659 m`, `dz_max=0.3588 m`); `|dyaw|` p99=`0.1902 rad` ($\approx 10.90^\circ$) / max=`0.9855 rad` ($\approx 56.47^\circ$).
-- **Etapa 3:** Primera mitad de `src/uav_ip/uav_ip/icil/scene_encoder.py` (`SinusoidalPosEmb3D(scale=0.1)`, FPS/$k$-NN, `SceneEncoderPhi`, `OccupancyDecoderPsi`, `load_pretrained_scene_encoder`), `src/uav_ip/scripts/icil/pretrain_scene_encoder.py` y `src/uav_ip/test/icil/test_scene_encoder.py` implementados y verificados en `~/venv_ip` (`7 passed`).
-  - Checkpoint `checkpoints/scene_encoder.pt` pre-entrenado con `M=32`, `d_model=128`, `pos_scale=0.1` en 25 épocas (CPU): `best_val_acc = 92.79%`, `best_val_loss = 0.1791`.
-- **Listo para retomar desde Etapa 4:** Completar la segunda mitad de `src/uav_ip/uav_ip/icil/scene_encoder.py` con `LocalStateEncoderSigma` ($\sigma$, grafo bipartito $M \to 6$ con `torch_geometric.nn.TransformerConv`) y añadir sus tests de congelamiento de $\phi_e$ y flujo de gradientes en `src/uav_ip/test/icil/test_scene_encoder.py`.
+- **Etapa 3:** Primera mitad de `src/uav_ip/uav_ip/icil/scene_encoder.py` (`SinusoidalPosEmb3D` diádico NeRF con 10 octavas y `scale=0.1`, FPS/$k$-NN, `SceneEncoderPhi` estrictamente invariante a traslación, `OccupancyDecoderPsi`, `load_pretrained_scene_encoder`) y `src/uav_ip/scripts/icil/pretrain_scene_encoder.py`.
+  - Checkpoint `checkpoints/scene_encoder.pt` re-entrenado tras la auditoría (commit `b266786`, `M=32`, `d_model=128`, `pos_scale=0.1`, `num_freqs=10`, 25 épocas CPU): **`best_val_acc = 99.09%`**, **`best_val_loss = 0.0264`** (historial guardado en `checkpoints/scene_encoder_history.csv`).
+- **Etapa 4:** Segunda mitad de `src/uav_ip/uav_ip/icil/scene_encoder.py` (`_HeteroSigmaLayer` y `LocalStateEncoderSigma`: grafo local heterogéneo `scene->scene` + `scene->uav` + `uav->uav`, `encode_observation`, `encode_demo_sequence` con máscara y `encode_imagined_actions` según Ec. 6) y suite completa en `src/uav_ip/test/icil/test_scene_encoder.py` (`12 passed` en `~/venv_ip`).
+- **Listo para retomar desde Etapa 5:** Implementar `src/uav_ip/uav_ip/icil/policy_net.py` (`ContextGraphPhi` $\varphi$ heterogéneo, `ActionDenoisingGraphPsi` $\psi$ con $\sigma(\mathcal{G}_l^a)$, difusión DDPM con normalización independiente de $\Delta\mathbf{p}_t/\Delta\mathbf{p}_r$ y muestreo DDIM) y el "Test Dorado" + Context-Swap en `src/uav_ip/test/icil/test_policy_net.py`.
 
 ---
 

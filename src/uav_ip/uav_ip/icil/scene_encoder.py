@@ -611,3 +611,417 @@ def load_pretrained_scene_encoder(
         for param in encoder.parameters():
             param.requires_grad = False
     return encoder, ckpt
+
+
+# ============================================================================
+# 6. Etapa 4: Grafo Local Heterogéneo \sigma (Escena Congelada + Estado UAV)
+# ============================================================================
+
+class _HeteroSigmaLayer(nn.Module):
+    r"""
+    Una capa del grafo local heterogéneo \sigma (Instant Policy, Fig. 2 izq.,
+    Apéndices C y H) con pesos separados por tipo de arista:
+      - ('scene', 'to', 'scene'): k-NN entre centroides de escena (si update_scene=True).
+      - ('scene', 'to', 'uav'):   bipartito M -> 6 hacia los keypoints del UAV.
+      - ('uav',   'to', 'uav'):   interacción completa 6 -> 6 entre keypoints del UAV.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        edge_dim: int = 60,
+        num_heads: int = 4,
+        update_scene: bool = True,
+    ) -> None:
+        super().__init__()
+        if d_model % num_heads != 0:
+            raise ValueError(
+                f"d_model ({d_model}) debe ser divisible por num_heads ({num_heads})"
+            )
+        head_dim = d_model // num_heads
+        self.update_scene = bool(update_scene)
+
+        if self.update_scene:
+            self.conv_s2s = TransformerConv(
+                in_channels=d_model,
+                out_channels=head_dim,
+                heads=num_heads,
+                concat=True,
+                beta=True,
+                edge_dim=edge_dim,
+            )
+            self.norm_s1 = nn.LayerNorm(d_model)
+            self.ffn_s = nn.Sequential(
+                nn.Linear(d_model, d_model * 2),
+                nn.GELU(),
+                nn.Linear(d_model * 2, d_model),
+            )
+            self.norm_s2 = nn.LayerNorm(d_model)
+
+        self.conv_s2u = TransformerConv(
+            in_channels=(d_model, d_model),
+            out_channels=head_dim,
+            heads=num_heads,
+            concat=True,
+            beta=True,
+            edge_dim=edge_dim,
+        )
+        self.conv_u2u = TransformerConv(
+            in_channels=d_model,
+            out_channels=head_dim,
+            heads=num_heads,
+            concat=True,
+            beta=True,
+            edge_dim=edge_dim,
+        )
+        self.norm_u1 = nn.LayerNorm(d_model)
+        self.ffn_u = nn.Sequential(
+            nn.Linear(d_model, d_model * 2),
+            nn.GELU(),
+            nn.Linear(d_model * 2, d_model),
+        )
+        self.norm_u2 = nn.LayerNorm(d_model)
+
+    def forward(
+        self,
+        x_scene: torch.Tensor,
+        x_uav: torch.Tensor,
+        edge_s2s: torch.Tensor,
+        attr_s2s: torch.Tensor,
+        edge_s2u: torch.Tensor,
+        attr_s2u: torch.Tensor,
+        edge_u2u: torch.Tensor,
+        attr_u2u: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # 1. Mensajes hacia los 6 nodos del UAV (pesos separados + suma, Apéndice C)
+        msg_s2u = self.conv_s2u((x_scene, x_uav), edge_s2u, edge_attr=attr_s2u)
+        msg_u2u = self.conv_u2u(x_uav, edge_u2u, edge_attr=attr_u2u)
+        h_uav = self.norm_u1(x_uav + msg_s2u + msg_u2u)
+        new_uav = self.norm_u2(h_uav + self.ffn_u(h_uav))
+
+        # 2. Contextualización escena-escena (solo si alimenta una capa posterior)
+        if self.update_scene:
+            msg_s2s = self.conv_s2s(x_scene, edge_s2s, edge_attr=attr_s2s)
+            h_scene = self.norm_s1(x_scene + msg_s2s)
+            new_scene = self.norm_s2(h_scene + self.ffn_s(h_scene))
+        else:
+            new_scene = x_scene
+
+        return new_scene, new_uav
+
+
+class LocalStateEncoderSigma(nn.Module):
+    r"""
+    Codificador de Estado Local Heterogéneo \sigma (Instant Policy, §3.2 y Apéndice C).
+    Fusiona los M tokens geométricos locales de \phi_e (congelado) con el estado
+    propio del UAV (`vel_flu`, `flight_state`) sobre los 6 keypoints canónicos
+    en el marco Horizontal FLU.
+
+    Soporta tres modos de uso:
+      1. `forward(...)`: sobre `(scene_centroids, scene_feats, vel_flu, flight_state)` -> `(B, 6, d_model)`.
+      2. `encode_observation(...)` / `encode_demo_sequence(...)`: ejecuta \phi_e congelado
+         bajo `torch.no_grad()` y aplica \sigma sobre observación viva o demos con máscara.
+      3. `encode_imagined_actions(...)`: proyecta los centroides de escena al marco
+         Horizontal FLU de cada pose futura candidata T_{EA}^{(t, k)} (Instant Policy Ec. 6
+         y Apéndice E) para evaluar \sigma(\mathcal{G}_l^a) en Etapa 5.
+    """
+
+    NUM_KEYPOINTS: int = 6
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        num_heads: int = 4,
+        num_layers: int = 2,
+        k_scene_knn: int = 8,
+        pos_scale: float = 0.1,
+        num_freqs: int = 10,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.num_layers = int(num_layers)
+        self.k_scene_knn = int(k_scene_knn)
+        self.pos_scale = float(pos_scale)
+        self.num_freqs = int(num_freqs)
+
+        kp_xyz = get_uav_keypoints(dtype=torch.float32)  # (6, 3) en metros (s = 1.0)
+        self.register_buffer("kp_xyz", kp_xyz, persistent=False)
+
+        # Aristas base uav -> uav (grafo completo dirigido sin auto-lazos: 6 * 5 = 30 aristas)
+        u2u_src, u2u_dst = [], []
+        for i in range(self.NUM_KEYPOINTS):
+            for j in range(self.NUM_KEYPOINTS):
+                if i != j:
+                    u2u_src.append(i)
+                    u2u_dst.append(j)
+        self.register_buffer("u2u_src_base", torch.tensor(u2u_src, dtype=torch.long), persistent=False)
+        self.register_buffer("u2u_dst_base", torch.tensor(u2u_dst, dtype=torch.long), persistent=False)
+
+        # Codificación Fourier 3D pura (6 * num_freqs = 60) para aristas y keypoints
+        self.pos_emb = SinusoidalPosEmb3D(dim=None, scale=self.pos_scale, num_freqs=self.num_freqs)
+        edge_dim = self.pos_emb.out_dim
+
+        self.kp_id_emb = nn.Embedding(self.NUM_KEYPOINTS, self.d_model)
+        self.kp_pos_proj = nn.Linear(edge_dim, self.d_model)
+        self.state_mlp = nn.Sequential(
+            nn.Linear(4, self.d_model),
+            nn.GELU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+
+        self.scene_norm = nn.LayerNorm(self.d_model)
+        self.kp_in_norm = nn.LayerNorm(self.d_model)
+
+        self.layers = nn.ModuleList(
+            [
+                _HeteroSigmaLayer(
+                    d_model=self.d_model,
+                    edge_dim=edge_dim,
+                    num_heads=self.num_heads,
+                    update_scene=(layer_idx < self.num_layers - 1),
+                )
+                for layer_idx in range(self.num_layers)
+            ]
+        )
+
+    def _build_scene_knn_edges(
+        self,
+        scene_centroids: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, M, _ = scene_centroids.shape
+        device = scene_centroids.device
+        if M <= 1:
+            idx = torch.arange(B * M, device=device)
+            edge_index = torch.stack([idx, idx], dim=0)
+            rel = torch.zeros((B * M, 3), device=device, dtype=scene_centroids.dtype)
+            return edge_index, self.pos_emb(rel).to(dtype=dtype)
+
+        k_eff = min(self.k_scene_knn, M - 1)
+        dists = torch.cdist(scene_centroids, scene_centroids, p=2.0)  # (B, M, M)
+        diag_mask = torch.eye(M, dtype=torch.bool, device=device).unsqueeze(0)
+        dists = dists.masked_fill(diag_mask, float("inf"))
+        _, nbr_idx = torch.topk(dists, k=k_eff, dim=-1, largest=False)  # (B, M, k_eff)
+
+        nbr_xyz = gather_points(scene_centroids, nbr_idx)  # (B, M, k_eff, 3)
+        rel_s2s = scene_centroids.unsqueeze(2) - nbr_xyz  # p_dst - p_src: (B, M, k_eff, 3)
+        attr_s2s = self.pos_emb(rel_s2s).to(dtype=dtype).reshape(B * M * k_eff, -1)
+
+        b_off = (torch.arange(B, device=device) * M).view(B, 1, 1)
+        src = (b_off + nbr_idx).reshape(-1)
+        dst = (b_off + torch.arange(M, device=device).view(1, M, 1).expand(B, M, k_eff)).reshape(-1)
+        return torch.stack([src, dst], dim=0), attr_s2s
+
+    @staticmethod
+    def _build_bipartite_edge_index(
+        batch_size: int,
+        num_centroids: int,
+        num_keypoints: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        b_idx = torch.arange(batch_size, device=device).view(batch_size, 1, 1)
+        m_idx = torch.arange(num_centroids, device=device).view(1, num_centroids, 1)
+        k_idx = torch.arange(num_keypoints, device=device).view(1, 1, num_keypoints)
+        src = (b_idx * num_centroids + m_idx).expand(batch_size, num_centroids, num_keypoints)
+        dst = (b_idx * num_keypoints + k_idx).expand(batch_size, num_centroids, num_keypoints)
+        return torch.stack([src.reshape(-1), dst.reshape(-1)], dim=0)
+
+    def _build_u2u_edges(
+        self,
+        batch_size: int,
+        kp_xyz: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        device = kp_xyz.device
+        E_u = self.u2u_src_base.numel()
+        b_off = (torch.arange(batch_size, device=device) * self.NUM_KEYPOINTS).unsqueeze(1)
+        src = (b_off + self.u2u_src_base.unsqueeze(0)).reshape(-1)
+        dst = (b_off + self.u2u_dst_base.unsqueeze(0)).reshape(-1)
+
+        rel_base = kp_xyz[self.u2u_dst_base] - kp_xyz[self.u2u_src_base]  # (30, 3)
+        attr_base = self.pos_emb(rel_base).to(dtype=dtype)  # (30, edge_dim)
+        attr = attr_base.unsqueeze(0).expand(batch_size, E_u, -1).reshape(batch_size * E_u, -1)
+        return torch.stack([src, dst], dim=0), attr
+
+    def forward(
+        self,
+        scene_centroids: torch.Tensor,
+        scene_feats: torch.Tensor,
+        vel_flu: torch.Tensor,
+        flight_state: torch.Tensor,
+    ) -> torch.Tensor:
+        if scene_centroids.ndim != 3 or scene_centroids.shape[-1] != 3:
+            raise ValueError(
+                f"scene_centroids debe tener forma (B, M, 3), recibido: {scene_centroids.shape}"
+            )
+        B, M, _ = scene_centroids.shape
+        K = self.NUM_KEYPOINTS
+        device = scene_centroids.device
+        dtype = scene_feats.dtype
+
+        if scene_feats.shape != (B, M, self.d_model):
+            raise ValueError(
+                f"scene_feats esperado {(B, M, self.d_model)}, recibido: {scene_feats.shape}"
+            )
+        if vel_flu.shape != (B, 3):
+            raise ValueError(f"vel_flu esperado {(B, 3)}, recibido: {vel_flu.shape}")
+        if flight_state.ndim == 1:
+            flight_state = flight_state.unsqueeze(-1)
+        if flight_state.shape != (B, 1):
+            raise ValueError(
+                f"flight_state esperado {(B, 1)}, recibido: {flight_state.shape}"
+            )
+
+        kp_xyz = self.kp_xyz.to(device=device, dtype=scene_centroids.dtype)  # (6, 3)
+        kp_ids = torch.arange(K, device=device)
+        kp_pos_feat = self.kp_pos_proj(self.pos_emb(kp_xyz).to(dtype=dtype))
+        kp_base = self.kp_id_emb(kp_ids) + kp_pos_feat  # (6, d_model)
+
+        proprio = torch.cat([vel_flu.to(dtype=dtype), flight_state.to(dtype=dtype)], dim=-1)
+        state_feat = self.state_mlp(proprio).unsqueeze(1)  # (B, 1, d_model)
+
+        x_uav = self.kp_in_norm(kp_base.unsqueeze(0) + state_feat)  # (B, 6, d_model)
+        x_scene = self.scene_norm(scene_feats)  # (B, M, d_model)
+
+        # Aristas heterogéneas (todas con desplazamientos relativos p_dst - p_src en Horizontal FLU)
+        edge_s2s, attr_s2s = self._build_scene_knn_edges(scene_centroids, dtype=dtype)
+        rel_s2u = kp_xyz.view(1, 1, K, 3) - scene_centroids.unsqueeze(2)  # (B, M, 6, 3)
+        attr_s2u = self.pos_emb(rel_s2u).to(dtype=dtype).reshape(B * M * K, -1)
+        edge_s2u = self._build_bipartite_edge_index(B, M, K, device=device)
+        edge_u2u, attr_u2u = self._build_u2u_edges(B, kp_xyz, dtype=dtype)
+
+        x_scene_flat = x_scene.reshape(B * M, self.d_model)
+        x_uav_flat = x_uav.reshape(B * K, self.d_model)
+
+        for layer in self.layers:
+            x_scene_flat, x_uav_flat = layer(
+                x_scene_flat,
+                x_uav_flat,
+                edge_s2s,
+                attr_s2s,
+                edge_s2u,
+                attr_s2u,
+                edge_u2u,
+                attr_u2u,
+            )
+
+        return x_uav_flat.reshape(B, K, self.d_model)
+
+    def encode_observation(
+        self,
+        scene_encoder: SceneEncoderPhi,
+        cloud: torch.Tensor,
+        vel_flu: torch.Tensor,
+        flight_state: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        r"""
+        Ejecuta \phi_e congelado bajo `torch.no_grad()` y aplica \sigma.
+        Retorna `(kp_feats, centroids, scene_feats)` para poder reutilizar
+        `(centroids, scene_feats)` directamente en `encode_imagined_actions` (Etapa 5).
+        """
+        if scene_encoder.training:
+            scene_encoder.eval()
+        with torch.no_grad():
+            centroids, feats = scene_encoder(cloud)
+        c_det, f_det = centroids.detach(), feats.detach()
+        kp_feats = self.forward(c_det, f_det, vel_flu, flight_state)
+        return kp_feats, c_det, f_det
+
+    def encode_imagined_actions(
+        self,
+        scene_centroids: torch.Tensor,
+        scene_feats: torch.Tensor,
+        action_cum_se3: torch.Tensor,
+        action_vel_flu: torch.Tensor,
+        action_flight_state: torch.Tensor,
+    ) -> torch.Tensor:
+        r"""
+        Evalúa \sigma(\mathcal{G}_l^a) sobre T poses futuras candidatas `action_cum_se3`
+        `(B, T, 4, 4)` (Instant Policy, Ec. 6 y Apéndice E), proyectando los M centroides
+        al marco Horizontal FLU de cada pose futura mediante T_{EA}^{-1} c_i.
+        Retorna: `(B, T, 6, d_model)`.
+        """
+        B, T, _, _ = action_cum_se3.shape
+        M = scene_centroids.shape[1]
+
+        T_inv = invert_se3(action_cum_se3)  # (B, T, 4, 4)
+        R_inv = T_inv[..., :3, :3]  # (B, T, 3, 3)
+        t_inv = T_inv[..., :3, 3]   # (B, T, 3)
+
+        c_exp = scene_centroids.unsqueeze(1).expand(B, T, M, 3)
+        c_in_k = torch.matmul(c_exp, R_inv.transpose(-1, -2)) + t_inv.unsqueeze(2)
+        f_exp = scene_feats.unsqueeze(1).expand(B, T, M, self.d_model)
+
+        kp_feats = self.forward(
+            c_in_k.reshape(B * T, M, 3),
+            f_exp.reshape(B * T, M, self.d_model),
+            action_vel_flu.reshape(B * T, 3),
+            action_flight_state.reshape(B * T, 1),
+        )
+        return kp_feats.reshape(B, T, self.NUM_KEYPOINTS, self.d_model)
+
+    def encode_demo_sequence(
+        self,
+        scene_encoder: SceneEncoderPhi,
+        demo_clouds: torch.Tensor,
+        demo_vel_flu: torch.Tensor,
+        demo_flight_state: torch.Tensor,
+        demo_mask: Optional[torch.Tensor] = None,
+        chunk_size: int = 64,
+    ) -> torch.Tensor:
+        r"""
+        Codifica un lote de secuencias de demostración `(B, N_demos, L, ...)`
+        produciendo `(B, N_demos, L, 6, d_model)`. Evalúa únicamente keyframes
+        válidos cuando `demo_mask` contiene padding y deja en cero exacto el resto.
+        """
+        if demo_clouds.ndim != 5 or demo_clouds.shape[-1] != 3:
+            raise ValueError(
+                f"demo_clouds esperado (B, N_demos, L, N_pts, 3), recibido: {demo_clouds.shape}"
+            )
+        B, N_demos, L, N_pts, _ = demo_clouds.shape
+        total_frames = B * N_demos * L
+        device = demo_clouds.device
+        dtype = demo_vel_flu.dtype
+
+        clouds_flat = demo_clouds.reshape(total_frames, N_pts, 3)
+        vel_flat = demo_vel_flu.reshape(total_frames, 3)
+        fs_flat = demo_flight_state.reshape(total_frames, 1)
+
+        if demo_mask is not None:
+            if demo_mask.shape != (B, N_demos, L):
+                raise ValueError(
+                    f"demo_mask esperado {(B, N_demos, L)}, recibido: {demo_mask.shape}"
+                )
+            valid_idx = demo_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+        else:
+            valid_idx = torch.arange(total_frames, device=device)
+
+        out_flat = torch.zeros(
+            (total_frames, self.NUM_KEYPOINTS, self.d_model),
+            device=device,
+            dtype=dtype,
+        )
+        if valid_idx.numel() == 0:
+            return out_flat.reshape(B, N_demos, L, self.NUM_KEYPOINTS, self.d_model)
+
+        if scene_encoder.training:
+            scene_encoder.eval()
+
+        v_clouds = clouds_flat[valid_idx]
+        centroids_list, feats_list = [], []
+        with torch.no_grad():
+            for start in range(0, v_clouds.shape[0], chunk_size):
+                end = min(start + chunk_size, v_clouds.shape[0])
+                c_chunk, f_chunk = scene_encoder(v_clouds[start:end])
+                centroids_list.append(c_chunk.detach())
+                feats_list.append(f_chunk.detach())
+
+        v_out = self.forward(
+            torch.cat(centroids_list, dim=0),
+            torch.cat(feats_list, dim=0),
+            vel_flat[valid_idx],
+            fs_flat[valid_idx],
+        )
+        out_flat[valid_idx] = v_out.to(dtype=dtype)
+        return out_flat.reshape(B, N_demos, L, self.NUM_KEYPOINTS, self.d_model)
