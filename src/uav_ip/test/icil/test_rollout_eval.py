@@ -193,13 +193,13 @@ def test_closed_loop_rollout_overfitted_policy_accepted() -> None:
         dataset_root=ds_root,
         split="train",
         num_demos=1,
-        num_keyframes=6,
+        num_keyframes=5,
         horizon=8,
         action_stride=1,
         include_aug=True,
         deterministic_demos=True,
         max_tasks=max_tasks,
-        flight_state_flip_prob=0.20,
+        flight_state_flip_prob=0.10,
     )
 
     # Elegir el episodio más corto sin órbitas multivuelta (>360°) ambiguas en 1 episodio
@@ -215,19 +215,10 @@ def test_closed_loop_rollout_overfitted_policy_accepted() -> None:
 
     fixed_demos = select_task_demos(ds, ep["task_id"], exclude_ep_idx=ep_idx, num_demos=1)
     demo_single = {k: v.squeeze(0) for k, v in fixed_demos.items()}
-
-    # Pool de muestras del episodio (sobremuestreando transición/descenso final para aterrizaje limpio)
-    sample_pool: list[int] = []
-    for s_idx, (_, s_ep_idx, is_aug, step_i) in enumerate(ds.samples):
-        if s_ep_idx != ep_idx:
-            continue
-        sample_pool.append(s_idx)
-        t_ref = int(ep["aug_timestep_idx"][step_i].item()) if is_aug else step_i
-        if t_ref >= max(0, ep["T_ep"] - 20):
-            sample_pool.extend([s_idx, s_idx])
+    sample_pool = [s_idx for s_idx, (_, s_ep_idx, _, _) in enumerate(ds.samples) if s_ep_idx == ep_idx]
 
     torch.manual_seed(2026)
-    scene_enc, orig_phi_forward, cached_phi_forward = _load_frozen_phi_e(32, 128)
+    scene_enc, orig_phi_forward, _ = _load_frozen_phi_e(32, 128)
     model = InstantPolicyNet(
         scene_encoder=scene_enc,
         horizon=8,
@@ -236,17 +227,26 @@ def test_closed_loop_rollout_overfitted_policy_accepted() -> None:
     )
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=1e-3, weight_decay=1e-4)
-    max_train_steps = 600
-    batch_size = 32
+    max_train_steps = 450
+    batch_size = min(20, len(sample_pool))
     scheduler = _make_warmup_cosine_scheduler(optimizer, num_steps=max_train_steps, warmup_steps=30)
 
     pool_t = torch.tensor(sample_pool, dtype=torch.long)
+    perm = torch.empty((0,), dtype=torch.long)
+    cursor = 0
+    ema_start = 300
+    ema_decay = 0.96
+    ema_weights: Dict[str, torch.Tensor] = {}
     losses: list[float] = []
-    last_res: Dict[str, object] = {}
 
+    model.train()
     for step in range(1, max_train_steps + 1):
-        model.train()
-        picks = pool_t[torch.randint(0, len(pool_t), (batch_size,))].tolist()
+        if cursor + batch_size > len(perm):
+            perm = pool_t[torch.randperm(len(pool_t))]
+            cursor = 0
+        picks = perm[cursor : cursor + batch_size].tolist()
+        cursor += batch_size
+
         items = []
         for s_i in picks:
             sample = ds[s_i]
@@ -262,25 +262,32 @@ def test_closed_loop_rollout_overfitted_policy_accepted() -> None:
         scheduler.step()
         losses.append(float(loss.item()))
 
-        if step in (300, 450, 600):
-            recent_loss = sum(losses[-25:]) / min(len(losses), 25)
-            if recent_loss < 0.10 or step == max_train_steps:
-                # Ejecutar el rollout con `scene_encoder.forward` original sin caché de test
-                scene_enc.forward = orig_phi_forward  # type: ignore[method-assign]
-                torch.manual_seed(1234)
-                last_res = rollout_episode(
-                    ep=ep,
-                    waypoints_cfg=waypoints_cfg,
-                    model=model,
-                    demos=fixed_demos,
-                    t_exec=4,
-                    num_ddim_steps=8,
-                    seed=42,
-                )
-                if bool(last_res.get("accepted")):
-                    break
-                # Restaurar caché de phi_e conservando las nubes ya calculadas
-                scene_enc.forward = cached_phi_forward  # type: ignore[method-assign]
+        if step >= ema_start:
+            for name, p in model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if name not in ema_weights:
+                    ema_weights[name] = p.detach().clone()
+                else:
+                    ema_weights[name].mul_(ema_decay).add_(p.detach(), alpha=1.0 - ema_decay)
+
+    for name, p in model.named_parameters():
+        if name in ema_weights:
+            p.data.copy_(ema_weights[name])
+
+    # Ejecutar el rollout con `scene_encoder.forward` original sin caché de test
+    scene_enc.forward = orig_phi_forward  # type: ignore[method-assign]
+    with torch.random.fork_rng():
+        torch.manual_seed(1234)
+        last_res = rollout_episode(
+            ep=ep,
+            waypoints_cfg=waypoints_cfg,
+            model=model,
+            demos=fixed_demos,
+            t_exec=4,
+            num_ddim_steps=8,
+            seed=42,
+        )
 
     init_loss = sum(losses[:15]) / 15.0
     final_loss = sum(losses[-15:]) / 15.0
