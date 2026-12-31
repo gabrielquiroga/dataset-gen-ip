@@ -34,6 +34,7 @@ setup(
             'synthetic_lidar = uav_ip.synthetic_lidar:main',
             'visualize_dataset = uav_ip.visualize_dataset:main',
             'validate_episode = uav_ip.validate_episode:main',
+            'instant_policy_pilot = uav_ip.icil.instant_policy_pilot:main',
         ],
     },
 )
