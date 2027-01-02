@@ -16,7 +16,11 @@ import torch
 from torch import Tensor
 import yaml
 
-from uav_ip.icil.dataset import InContextDataset, extract_nominal_horizon
+from uav_ip.icil.dataset import (
+    InContextDataset,
+    compute_past_poses_flu,
+    extract_nominal_horizon,
+)
 from uav_ip.icil.geometry import se3_to_vec4, vec4_to_se3
 from uav_ip.icil.policy_net import InstantPolicyNet
 from uav_ip.synthetic_lidar import SyntheticLidarGenerator
@@ -48,15 +52,47 @@ def select_task_demos(
     candidates = [idx for idx in all_eps if idx != exclude_ep_idx] or list(all_eps)
     chosen = [candidates[k % len(candidates)] for k in range(n_demos)]
 
-    return {
-        "demo_clouds": torch.stack([dataset.episodes[d]["demo_cloud"] for d in chosen], dim=0).unsqueeze(0),
-        "demo_poses_se3": torch.stack([dataset.episodes[d]["demo_pose_se3"] for d in chosen], dim=0).unsqueeze(0),
-        "demo_vel_flu": torch.stack([dataset.episodes[d]["demo_vel_flu"] for d in chosen], dim=0).unsqueeze(0),
+    out: Dict[str, Tensor] = {
+        "demo_clouds": torch.stack(
+            [dataset.episodes[d]["demo_cloud"] for d in chosen], dim=0
+        ).unsqueeze(0),
+        "demo_poses_se3": torch.stack(
+            [dataset.episodes[d]["demo_pose_se3"] for d in chosen], dim=0
+        ).unsqueeze(0),
+        "demo_vel_flu": torch.stack(
+            [dataset.episodes[d]["demo_vel_flu"] for d in chosen], dim=0
+        ).unsqueeze(0),
         "demo_flight_state": torch.stack(
             [dataset.episodes[d]["demo_flight_state"] for d in chosen], dim=0
         ).unsqueeze(0),
-        "demo_mask": torch.stack([dataset.episodes[d]["demo_mask"] for d in chosen], dim=0).unsqueeze(0),
+        "demo_mask": torch.stack(
+            [dataset.episodes[d]["demo_mask"] for d in chosen], dim=0
+        ).unsqueeze(0),
+        "demo_past_poses_flu": torch.stack(
+            [dataset.episodes[d]["demo_past_poses_flu"] for d in chosen], dim=0
+        ).unsqueeze(0),
+        "demo_actions": torch.stack(
+            [dataset.episodes[d]["demo_action"] for d in chosen], dim=0
+        ).unsqueeze(0),
+        "demo_arc_progress": torch.stack(
+            [dataset.episodes[d]["demo_arc_progress"] for d in chosen], dim=0
+        ).unsqueeze(0),
+        "demo_total_arc": torch.stack(
+            [dataset.episodes[d]["total_arc_m"] for d in chosen], dim=0
+        ).unsqueeze(0),
     }
+    if all(
+        "demo_centroids" in dataset.episodes[d]
+        and "demo_scene_feats" in dataset.episodes[d]
+        for d in chosen
+    ):
+        out["demo_centroids"] = torch.stack(
+            [dataset.episodes[d]["demo_centroids"] for d in chosen], dim=0
+        ).unsqueeze(0)
+        out["demo_scene_feats"] = torch.stack(
+            [dataset.episodes[d]["demo_scene_feats"] for d in chosen], dim=0
+        ).unsqueeze(0)
+    return out
 
 
 def interpolate_rollout_to_50hz_telemetry(
@@ -127,9 +163,17 @@ def interpolate_rollout_to_50hz_telemetry(
                 "timestamp_sample_us": t_us,
                 "pose_frame": 1,
                 "velocity_frame": 1,
-                "position": [float(pos_50[i, 1]), float(pos_50[i, 0]), float(-pos_50[i, 2])],
+                "position": [
+                    float(pos_50[i, 1]),
+                    float(pos_50[i, 0]),
+                    float(-pos_50[i, 2]),
+                ],
                 "q": [math.cos(0.5 * yaw_ned), 0.0, 0.0, math.sin(0.5 * yaw_ned)],
-                "velocity": [float(vel_50[i, 1]), float(vel_50[i, 0]), float(-vel_50[i, 2])],
+                "velocity": [
+                    float(vel_50[i, 1]),
+                    float(vel_50[i, 0]),
+                    float(-vel_50[i, 2]),
+                ],
                 "reset_counter": 0,
             }
         )
@@ -200,38 +244,67 @@ def rollout_episode(
     if not oracle and model is None:
         raise ValueError("Debe proporcionar `model` cuando `oracle=False`.")
 
-    T = int(horizon if horizon is not None else (model.horizon if model is not None else 8))
-    stride = max(1, int(action_stride if action_stride is not None else (model.action_stride if model is not None else 1)))
+    T = int(
+        horizon if horizon is not None else (model.horizon if model is not None else 8)
+    )
+    stride = max(
+        1,
+        int(
+            action_stride
+            if action_stride is not None
+            else (model.action_stride if model is not None else 1)
+        ),
+    )
     dt_base = float(dt if dt is not None else (model.dt if model is not None else 0.1))
     dt_step = dt_base * stride
     exec_steps = max(1, min(int(t_exec), T))
 
     T_ep = int(ep["pos_enu"].shape[0])
-    limit_steps = int(max_steps) if max_steps is not None else max(T_ep + 60, int(round(T_ep * 1.5)))
+    limit_steps = (
+        int(max_steps)
+        if max_steps is not None
+        else max(T_ep + 60, int(round(T_ep * 1.5)))
+    )
 
     if not oracle:
         assert model is not None
         if hasattr(model, "eval"):
             model.eval()
         if device is None:
-            params = list(model.parameters()) if isinstance(model, torch.nn.Module) else []
+            params = (
+                list(model.parameters()) if isinstance(model, torch.nn.Module) else []
+            )
             device = params[0].device if params else torch.device("cpu")
 
         if ctx_cache is None:
             if demos is None:
                 raise ValueError("Pase `demos` o `ctx_cache` cuando `oracle=False`.")
-            add_b = demos["demo_clouds"].ndim == 4
-            d_clouds = (demos["demo_clouds"].unsqueeze(0) if add_b else demos["demo_clouds"]).to(device)
-            d_poses = (demos["demo_poses_se3"].unsqueeze(0) if add_b else demos["demo_poses_se3"]).to(device)
-            d_vel = (demos["demo_vel_flu"].unsqueeze(0) if add_b else demos["demo_vel_flu"]).to(device)
-            d_fs = (demos["demo_flight_state"].unsqueeze(0) if add_b else demos["demo_flight_state"]).to(device)
-            d_mask = demos.get("demo_mask")
-            if d_mask is not None:
-                d_mask = (d_mask.unsqueeze(0) if add_b else d_mask).to(device)
-            ctx_cache = model.encode_context(d_clouds, d_poses, d_vel, d_fs, demo_mask=d_mask)
+            add_b = demos["demo_poses_se3"].ndim == 4
+
+            def _opt(key: str) -> Optional[Tensor]:
+                t = demos.get(key)
+                if t is None:
+                    return None
+                return (t.unsqueeze(0) if add_b else t).to(device)
+
+            ctx_cache = model.encode_context(
+                _opt("demo_clouds"),
+                _opt("demo_poses_se3"),
+                _opt("demo_vel_flu"),
+                _opt("demo_flight_state"),
+                demo_mask=_opt("demo_mask"),
+                demo_past_poses_flu=_opt("demo_past_poses_flu"),
+                demo_actions=_opt("demo_actions"),
+                demo_arc_progress=_opt("demo_arc_progress"),
+                demo_total_arc=_opt("demo_total_arc"),
+                demo_centroids=_opt("demo_centroids"),
+                demo_scene_feats=_opt("demo_scene_feats"),
+            )
 
         if lidar_gen is None:
-            lidar_gen = SyntheticLidarGenerator(r_max=10.0, scale_factor=1.0, target_points=2048)
+            lidar_gen = SyntheticLidarGenerator(
+                r_max=10.0, scale_factor=1.0, target_points=2048
+            )
 
     # `landmarks` y `landing_pad` se usan únicamente en el renderizador LiDAR, nunca en el control
     landmarks = waypoints_cfg.get("landmarks", [])
@@ -239,9 +312,25 @@ def rollout_episode(
 
     init_pos = ep["pos_enu"][0].detach().cpu().to(torch.float64)
     init_yaw = float(ep["yaw_enu"][0].item())
-    curr_T = vec4_to_se3(torch.tensor([init_pos[0].item(), init_pos[1].item(), init_pos[2].item(), init_yaw], dtype=torch.float64))
+    curr_T = vec4_to_se3(
+        torch.tensor(
+            [init_pos[0].item(), init_pos[1].item(), init_pos[2].item(), init_yaw],
+            dtype=torch.float64,
+        )
+    )
     curr_vel_flu = ep["vel_flu"][0].detach().cpu().to(torch.float32).clone()
     curr_fs = float(ep["flight_state"][0].item())
+
+    num_past_poses = int(getattr(model, "num_past_poses", 0)) if not oracle else 0
+    past_stride = int(getattr(model, "past_stride", 3)) if not oracle else 3
+    eff_past_stride = max(1, int(round(past_stride / stride)))
+    pose_history: List[Tensor] = [curr_T.to(torch.float32).clone()]
+    cum_arc_m = 0.0
+    mean_demo_arc_m = (
+        float(ctx_cache["mean_demo_arc_m"][0].item())
+        if (not oracle and ctx_cache is not None and "mean_demo_arc_m" in ctx_cache)
+        else 1.0
+    )
 
     traj_t: List[float] = [0.0]
     traj_pos: List[np.ndarray] = [init_pos.numpy().copy()]
@@ -254,16 +343,28 @@ def rollout_episode(
         if oracle:
             ep_cursor = step_count * stride
             if ep_cursor < T_ep - 1:
-                gt_dT, gt_fs, _ = extract_nominal_horizon(ep, ep_cursor, horizon=T, action_stride=stride)
+                gt_dT, gt_fs, _ = extract_nominal_horizon(
+                    ep, ep_cursor, horizon=T, action_stride=stride
+                )
                 pred_delta_se3 = gt_dT.detach().cpu().to(torch.float64)
                 pred_fs_prob = gt_fs.detach().cpu().to(torch.float32)
             else:
-                pred_delta_se3 = torch.eye(4, dtype=torch.float64).unsqueeze(0).expand(T, 4, 4).clone()
+                pred_delta_se3 = (
+                    torch.eye(4, dtype=torch.float64)
+                    .unsqueeze(0)
+                    .expand(T, 4, 4)
+                    .clone()
+                )
                 pred_fs_prob = torch.zeros((T, 1), dtype=torch.float32)
         else:
             assert model is not None and lidar_gen is not None and device is not None
             curr_v = se3_to_vec4(curr_T)
-            pose_list = [float(curr_v[0].item()), float(curr_v[1].item()), float(curr_v[2].item()), float(curr_v[3].item())]
+            pose_list = [
+                float(curr_v[0].item()),
+                float(curr_v[1].item()),
+                float(curr_v[2].item()),
+                float(curr_v[3].item()),
+            ]
             cloud_np = lidar_gen.generate_pointcloud(
                 drone_pose=pose_list,
                 landmarks=landmarks,
@@ -271,15 +372,41 @@ def rollout_episode(
                 as_tensor=False,
                 seed=int(seed + step_count),
             )
-            live_cloud = torch.from_numpy(np.asarray(cloud_np, dtype=np.float32)).unsqueeze(0).to(device=device)
+            live_cloud = (
+                torch.from_numpy(np.asarray(cloud_np, dtype=np.float32))
+                .unsqueeze(0)
+                .to(device=device)
+            )
             live_vel = curr_vel_flu.view(1, 3).to(device=device, dtype=torch.float32)
             live_fs = torch.tensor([[curr_fs]], device=device, dtype=torch.float32)
+
+            live_past: Optional[Tensor] = None
+            if num_past_poses > 0:
+                hist_t = torch.stack(pose_history, dim=0)
+                live_past = (
+                    compute_past_poses_flu(
+                        hist_t,
+                        curr_T.to(torch.float32),
+                        len(pose_history) - 1,
+                        num_past_poses=num_past_poses,
+                        past_stride=eff_past_stride,
+                    )
+                    .unsqueeze(0)
+                    .to(device=device)
+                )
+            live_prog = torch.tensor(
+                [[min(max(cum_arc_m / max(mean_demo_arc_m, 1.0), 0.0), 1.5)]],
+                device=device,
+                dtype=torch.float32,
+            )
 
             dT_out, fs_out = model.predict_actions(
                 live_cloud=live_cloud,
                 live_vel_flu=live_vel,
                 live_flight_state=live_fs,
                 ctx_cache=ctx_cache,
+                live_past_poses_flu=live_past,
+                live_progress=live_prog,
                 num_ddim_steps=num_ddim_steps,
             )
             pred_delta_se3 = dT_out[0].detach().cpu().to(torch.float64)
@@ -290,29 +417,48 @@ def rollout_episode(
                 break
 
             curr_v = se3_to_vec4(curr_T)
-            curr_x, curr_y, curr_z, curr_yaw = (float(curr_v[i].item()) for i in range(4))
+            curr_x, curr_y, curr_z, curr_yaw = (
+                float(curr_v[i].item()) for i in range(4)
+            )
             cand_v = se3_to_vec4(curr_T @ pred_delta_se3[k])
-            cand_x, cand_y, cand_z, cand_yaw = (float(cand_v[i].item()) for i in range(4))
+            cand_x, cand_y, cand_z, cand_yaw = (
+                float(cand_v[i].item()) for i in range(4)
+            )
             s_hat = float(pred_fs_prob[k].item())
 
             # Aterrizaje honesto: fijar (curr_x, curr_y) y descender verticalmente sin leer `landing`
-            honest_descent = (not oracle and s_hat < 0.5) or (oracle and (step_count * stride) >= T_ep - 1)
+            honest_descent = (not oracle and s_hat < 0.5) or (
+                oracle and (step_count * stride) >= T_ep - 1
+            )
             if honest_descent:
                 next_x, next_y, next_yaw = curr_x, curr_y, curr_yaw
                 dz_cand = cand_z - curr_z
-                raw_z = cand_z if dz_cand <= -0.20 * dt_step else (curr_z - float(landing_descent_mps) * dt_step)
+                raw_z = (
+                    cand_z
+                    if dz_cand <= -0.20 * dt_step
+                    else (curr_z - float(landing_descent_mps) * dt_step)
+                )
                 next_z = max(float(z_landing), raw_z)
                 curr_fs = 0.0
                 if next_z <= float(z_landing) + 1e-6:
                     landed = True
             else:
-                next_x, next_y, next_z, next_yaw = cand_x, cand_y, max(0.0, cand_z), cand_yaw
+                next_x, next_y, next_z, next_yaw = (
+                    cand_x,
+                    cand_y,
+                    max(0.0, cand_z),
+                    cand_yaw,
+                )
                 curr_fs = 0.0 if s_hat < 0.5 else 1.0
 
-            next_T = vec4_to_se3(torch.tensor([next_x, next_y, next_z, next_yaw], dtype=torch.float64))
+            next_T = vec4_to_se3(
+                torch.tensor([next_x, next_y, next_z, next_yaw], dtype=torch.float64)
+            )
             vel_enu = (next_T[:3, 3] - curr_T[:3, 3]) / dt_step
             curr_vel_flu = torch.matmul(next_T[:3, :3].T, vel_enu).to(torch.float32)
 
+            cum_arc_m += float(torch.linalg.norm(next_T[:3, 3] - curr_T[:3, 3]).item())
+            pose_history.append(next_T.to(torch.float32).clone())
             curr_T = next_T
             step_count += 1
             traj_t.append(step_count * dt_step)
@@ -331,7 +477,9 @@ def rollout_episode(
         aligned_pos = rollout_pos[:T_ep]
     else:
         t_gt = np.arange(T_ep, dtype=np.float64) * 0.1
-        aligned_pos = np.column_stack([np.interp(t_gt, rollout_t, rollout_pos[:, d]) for d in range(3)])
+        aligned_pos = np.column_stack(
+            [np.interp(t_gt, rollout_t, rollout_pos[:, d]) for d in range(3)]
+        )
 
     disp_err = np.linalg.norm(aligned_pos - gt_pos, axis=-1)
     ade_m = float(np.mean(disp_err))
@@ -375,7 +523,11 @@ def evaluate_dataset_rollouts(
     device: Optional[torch.device] = None,
 ) -> Dict[str, Any]:
     """Evalúa un conjunto de episodios de `InContextDataset` en lazo cerrado y resume métricas."""
-    lidar_gen = None if oracle else SyntheticLidarGenerator(r_max=10.0, scale_factor=1.0, target_points=2048)
+    lidar_gen = (
+        None
+        if oracle
+        else SyntheticLidarGenerator(r_max=10.0, scale_factor=1.0, target_points=2048)
+    )
 
     if one_episode_per_task:
         ep_indices = [eps[0] for eps in dataset.task_to_episodes.values() if eps]
@@ -388,7 +540,11 @@ def evaluate_dataset_rollouts(
     for idx, ep_idx in enumerate(ep_indices):
         ep = dataset.episodes[ep_idx]
         wp_cfg = load_episode_waypoints(ep["pt_path"])
-        demos = None if oracle else select_task_demos(dataset, ep["task_id"], ep_idx, num_demos=num_demos)
+        demos = (
+            None
+            if oracle
+            else select_task_demos(dataset, ep["task_id"], ep_idx, num_demos=num_demos)
+        )
         res = rollout_episode(
             ep=ep,
             waypoints_cfg=wp_cfg,

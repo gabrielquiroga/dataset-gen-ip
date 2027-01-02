@@ -16,6 +16,7 @@ from uav_ip.icil.geometry import get_uav_keypoints, invert_se3
 # 1. Codificación Posicional de Fourier 3D (con scale=0.1 interno)
 # ============================================================================
 
+
 class SinusoidalPosEmb3D(nn.Module):
     r"""
     Codificación posicional de Fourier 3D estilo NeRF / Instant Policy (§3.2, Apéndice A):
@@ -40,7 +41,7 @@ class SinusoidalPosEmb3D(nn.Module):
         self.num_freqs = int(num_freqs)
         self.scale = float(scale)
         self.raw_dim = 6 * self.num_freqs
-        
+
         freqs = (2.0 ** torch.arange(self.num_freqs, dtype=torch.float32)) * math.pi
         self.register_buffer("freqs", freqs, persistent=False)
 
@@ -59,12 +60,18 @@ class SinusoidalPosEmb3D(nn.Module):
             emb: Tensor (..., dim).
         """
         if coords.shape[-1] != 3:
-            raise ValueError(f"Se esperaba última dimensión 3, recibido: {coords.shape}")
+            raise ValueError(
+                f"Se esperaba última dimensión 3, recibido: {coords.shape}"
+            )
 
         # Escalado interno para evitar aliasing periódico
         scaled = coords * self.scale  # (..., 3)
-        angles = scaled.unsqueeze(-1) * self.freqs.to(dtype=coords.dtype, device=coords.device)
-        emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1).flatten(start_dim=-2)
+        angles = scaled.unsqueeze(-1) * self.freqs.to(
+            dtype=coords.dtype, device=coords.device
+        )
+        emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1).flatten(
+            start_dim=-2
+        )
         if self.proj is not None:
             return self.proj(emb)
         return emb
@@ -73,6 +80,7 @@ class SinusoidalPosEmb3D(nn.Module):
 # ============================================================================
 # 2. Utilidades Geométricas de Nube de Puntos (FPS y k-NN en PyTorch)
 # ============================================================================
+
 
 def farthest_point_sample(
     xyz: torch.Tensor,
@@ -95,7 +103,9 @@ def farthest_point_sample(
     npoint = int(npoint)
 
     if N <= npoint:
-        base_idx = torch.arange(N, device=device, dtype=torch.long).unsqueeze(0).expand(B, N)
+        base_idx = (
+            torch.arange(N, device=device, dtype=torch.long).unsqueeze(0).expand(B, N)
+        )
         if N == npoint:
             return base_idx
         pad_idx = base_idx[:, :1].expand(B, npoint - N)
@@ -181,6 +191,7 @@ def knn_group(
 # 3. Encoder Jerárquico de Escena \phi_e (Set Abstraction)
 # ============================================================================
 
+
 class SetAbstractionLayer(nn.Module):
     """
     Capa Set Abstraction estilo PointNet++ con codificación de Fourier 3D:
@@ -197,7 +208,7 @@ class SetAbstractionLayer(nn.Module):
         num_centroids: int,
         k_neighbors: int = 16,
         pos_scale: float = 0.1,
-        num_freqs: int = 10
+        num_freqs: int = 10,
     ) -> None:
         super().__init__()
         self.in_channels = int(in_channels)
@@ -205,7 +216,9 @@ class SetAbstractionLayer(nn.Module):
         self.num_centroids = int(num_centroids)
         self.k_neighbors = int(k_neighbors)
 
-        self.pos_emb = SinusoidalPosEmb3D(dim=None, scale=pos_scale, num_freqs=num_freqs)
+        self.pos_emb = SinusoidalPosEmb3D(
+            dim=None, scale=pos_scale, num_freqs=num_freqs
+        )
         mlp_in = self.pos_emb.out_dim + 3 + self.in_channels
         self.mlp = nn.Sequential(
             nn.Linear(mlp_in, out_channels),
@@ -230,7 +243,9 @@ class SetAbstractionLayer(nn.Module):
             centroids: (B, M, 3)
             new_feats: (B, M, out_channels)
         """
-        fps_idx = farthest_point_sample(xyz, self.num_centroids, deterministic=deterministic_fps)
+        fps_idx = farthest_point_sample(
+            xyz, self.num_centroids, deterministic=deterministic_fps
+        )
         centroids = gather_points(xyz, fps_idx)  # (B, M, 3)
 
         rel_xyz, grouped_feats, _ = knn_group(
@@ -257,6 +272,7 @@ class SceneEncoderPhi(nn.Module):
     Comprime una nube LiDAR egocéntrica (B, 2048, 3) en M centroides 3D y
     sus descriptores puramente locales (B, M, d_model).
     """
+
     def __init__(
         self,
         num_centroids: int = 32,
@@ -315,7 +331,9 @@ class SceneEncoderPhi(nn.Module):
         """
         if deterministic_fps is None:
             deterministic_fps = not self.training
-        mid_xyz, mid_feats = self.sa1(cloud, feats=None, deterministic_fps=deterministic_fps)
+        mid_xyz, mid_feats = self.sa1(
+            cloud, feats=None, deterministic_fps=deterministic_fps
+        )
         centroids, local_feats = self.sa2(
             mid_xyz, feats=mid_feats, deterministic_fps=deterministic_fps
         )
@@ -326,6 +344,7 @@ class SceneEncoderPhi(nn.Module):
 # ============================================================================
 # 4. Decoder Implícito de Ocupancia 3D \psi_e (Solo Pre-entrenamiento)
 # ============================================================================
+
 
 class OccupancyDecoderPsi(nn.Module):
     r"""
@@ -344,7 +363,9 @@ class OccupancyDecoderPsi(nn.Module):
         super().__init__()
         self.d_model = int(d_model)
         self.k_neighbors = int(k_neighbors)
-        self.pos_emb = SinusoidalPosEmb3D(dim=None, scale=pos_scale, num_freqs=num_freqs)
+        self.pos_emb = SinusoidalPosEmb3D(
+            dim=None, scale=pos_scale, num_freqs=num_freqs
+        )
 
         in_dim = self.d_model + self.pos_emb.out_dim + 4
         self.neighbor_mlp = nn.Sequential(
@@ -396,6 +417,7 @@ class OccupancyDecoderPsi(nn.Module):
 # 5. Generador de Escenas 3D Sintéticas para Pre-entrenamiento de \phi_e
 # ============================================================================
 
+
 def _sample_primitive_points(
     prim_type: int,
     n_pts: int,
@@ -419,29 +441,41 @@ def _sample_primitive_points(
         n_bar = n_pts // 4
         rem = n_pts - 3 * n_bar
         # Barra superior (z = +0.75)
-        top = torch.stack([
-            torch.empty(n_bar, device=device).uniform_(-0.05, 0.05),
-            torch.empty(n_bar, device=device).uniform_(-0.75, 0.75),
-            torch.empty(n_bar, device=device).uniform_(0.70, 0.80),
-        ], dim=-1)
+        top = torch.stack(
+            [
+                torch.empty(n_bar, device=device).uniform_(-0.05, 0.05),
+                torch.empty(n_bar, device=device).uniform_(-0.75, 0.75),
+                torch.empty(n_bar, device=device).uniform_(0.70, 0.80),
+            ],
+            dim=-1,
+        )
         # Barra inferior (z = -0.75)
-        bot = torch.stack([
-            torch.empty(n_bar, device=device).uniform_(-0.05, 0.05),
-            torch.empty(n_bar, device=device).uniform_(-0.75, 0.75),
-            torch.empty(n_bar, device=device).uniform_(-0.80, -0.70),
-        ], dim=-1)
+        bot = torch.stack(
+            [
+                torch.empty(n_bar, device=device).uniform_(-0.05, 0.05),
+                torch.empty(n_bar, device=device).uniform_(-0.75, 0.75),
+                torch.empty(n_bar, device=device).uniform_(-0.80, -0.70),
+            ],
+            dim=-1,
+        )
         # Pilar izquierdo (y = +0.70)
-        left = torch.stack([
-            torch.empty(n_bar, device=device).uniform_(-0.05, 0.05),
-            torch.empty(n_bar, device=device).uniform_(0.65, 0.75),
-            torch.empty(n_bar, device=device).uniform_(-0.70, 0.70),
-        ], dim=-1)
+        left = torch.stack(
+            [
+                torch.empty(n_bar, device=device).uniform_(-0.05, 0.05),
+                torch.empty(n_bar, device=device).uniform_(0.65, 0.75),
+                torch.empty(n_bar, device=device).uniform_(-0.70, 0.70),
+            ],
+            dim=-1,
+        )
         # Pilar derecho (y = -0.70)
-        right = torch.stack([
-            torch.empty(rem, device=device).uniform_(-0.05, 0.05),
-            torch.empty(rem, device=device).uniform_(-0.75, -0.65),
-            torch.empty(rem, device=device).uniform_(-0.70, 0.70),
-        ], dim=-1)
+        right = torch.stack(
+            [
+                torch.empty(rem, device=device).uniform_(-0.05, 0.05),
+                torch.empty(rem, device=device).uniform_(-0.75, -0.65),
+                torch.empty(rem, device=device).uniform_(-0.70, 0.70),
+            ],
+            dim=-1,
+        )
         return torch.cat([top, bot, left, right], dim=0)
 
     if prim_type == 2:  # Circular gate (toroide en plano Y-Z)
@@ -461,31 +495,46 @@ def _sample_primitive_points(
     n_s = n_sides // 4
     rem_s = n_sides - 3 * n_s
 
-    top = torch.stack([
-        torch.empty(n_top, device=device).uniform_(-1.0, 1.0),
-        torch.empty(n_top, device=device).uniform_(-1.0, 1.0),
-        torch.full((n_top,), 0.05, device=device),
-    ], dim=-1)
-    s_px = torch.stack([
-        torch.full((n_s,), 1.0, device=device),
-        torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
-        torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
-    ], dim=-1)
-    s_nx = torch.stack([
-        torch.full((n_s,), -1.0, device=device),
-        torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
-        torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
-    ], dim=-1)
-    s_py = torch.stack([
-        torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
-        torch.full((n_s,), 1.0, device=device),
-        torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
-    ], dim=-1)
-    s_ny = torch.stack([
-        torch.empty(rem_s, device=device).uniform_(-1.0, 1.0),
-        torch.full((rem_s,), -1.0, device=device),
-        torch.empty(rem_s, device=device).uniform_(-0.05, 0.05),
-    ], dim=-1)
+    top = torch.stack(
+        [
+            torch.empty(n_top, device=device).uniform_(-1.0, 1.0),
+            torch.empty(n_top, device=device).uniform_(-1.0, 1.0),
+            torch.full((n_top,), 0.05, device=device),
+        ],
+        dim=-1,
+    )
+    s_px = torch.stack(
+        [
+            torch.full((n_s,), 1.0, device=device),
+            torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
+            torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
+        ],
+        dim=-1,
+    )
+    s_nx = torch.stack(
+        [
+            torch.full((n_s,), -1.0, device=device),
+            torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
+            torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
+        ],
+        dim=-1,
+    )
+    s_py = torch.stack(
+        [
+            torch.empty(n_s, device=device).uniform_(-1.0, 1.0),
+            torch.full((n_s,), 1.0, device=device),
+            torch.empty(n_s, device=device).uniform_(-0.05, 0.05),
+        ],
+        dim=-1,
+    )
+    s_ny = torch.stack(
+        [
+            torch.empty(rem_s, device=device).uniform_(-1.0, 1.0),
+            torch.full((rem_s,), -1.0, device=device),
+            torch.empty(rem_s, device=device).uniform_(-0.05, 0.05),
+        ],
+        dim=-1,
+    )
     return torch.cat([top, s_px, s_nx, s_py, s_ny], dim=0)
 
 
@@ -523,13 +572,19 @@ def sample_synthetic_occupancy_batch(
             prim_type = int(torch.randint(0, 4, (1,), device=device).item())
             pts = _sample_primitive_points(prim_type, dense_pts_per_obj, device=device)
 
-            yaw = float(torch.empty(1, device=device).uniform_(-math.pi, math.pi).item())
+            yaw = float(
+                torch.empty(1, device=device).uniform_(-math.pi, math.pi).item()
+            )
             c, s = math.cos(yaw), math.sin(yaw)
-            rot = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], device=device)
+            rot = torch.tensor(
+                [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], device=device
+            )
 
             # Posición aleatoria uniforme en disco de radio 8.5 m y altura [-2.4, 2.0] m
             r_xy = 8.5 * math.sqrt(float(torch.rand(1, device=device).item()))
-            ang_xy = float(torch.empty(1, device=device).uniform_(0.0, 2.0 * math.pi).item())
+            ang_xy = float(
+                torch.empty(1, device=device).uniform_(0.0, 2.0 * math.pi).item()
+            )
             tx = r_xy * math.cos(ang_xy)
             ty = r_xy * math.sin(ang_xy)
             tz = float(torch.empty(1, device=device).uniform_(-2.4, 2.0).item())
@@ -554,20 +609,34 @@ def sample_synthetic_occupancy_batch(
         idx_pos = torch.randint(0, dense_surface.shape[0], (q_pos_n,), device=device)
         q_pos = dense_surface[idx_pos] + torch.randn(q_pos_n, 3, device=device) * 0.025
 
-        idx_shell = torch.randint(0, dense_surface.shape[0], (q_shell_n,), device=device)
-        q_shell = dense_surface[idx_shell] + torch.randn(q_shell_n, 3, device=device) * 0.25
+        idx_shell = torch.randint(
+            0, dense_surface.shape[0], (q_shell_n,), device=device
+        )
+        q_shell = (
+            dense_surface[idx_shell] + torch.randn(q_shell_n, 3, device=device) * 0.25
+        )
 
-        q_free = torch.stack([
-            torch.empty(q_free_n, device=device).uniform_(-9.0, 9.0),
-            torch.empty(q_free_n, device=device).uniform_(-9.0, 9.0),
-            torch.empty(q_free_n, device=device).uniform_(-2.8, 2.6),
-        ], dim=-1)
+        q_free = torch.stack(
+            [
+                torch.empty(q_free_n, device=device).uniform_(-9.0, 9.0),
+                torch.empty(q_free_n, device=device).uniform_(-9.0, 9.0),
+                torch.empty(q_free_n, device=device).uniform_(-2.8, 2.6),
+            ],
+            dim=-1,
+        )
 
         queries = torch.cat([q_pos, q_shell, q_free], dim=0)  # (Q, 3)
 
         # Etiqueta exacta por distancia mínima a la superficie densa
-        min_dists = torch.cdist(queries.unsqueeze(0), dense_surface.unsqueeze(0)).squeeze(0).min(dim=-1).values
-        labels = (min_dists <= surface_threshold_m).to(torch.float32).unsqueeze(-1)  # (Q, 1)
+        min_dists = (
+            torch.cdist(queries.unsqueeze(0), dense_surface.unsqueeze(0))
+            .squeeze(0)
+            .min(dim=-1)
+            .values
+        )
+        labels = (
+            (min_dists <= surface_threshold_m).to(torch.float32).unsqueeze(-1)
+        )  # (Q, 1)
 
         clouds_list.append(cloud)
         queries_list.append(queries)
@@ -591,7 +660,9 @@ def load_pretrained_scene_encoder(
     """
     ckpt_path = Path(checkpoint_path)
     if not ckpt_path.is_file():
-        raise FileNotFoundError(f"No se encontró el checkpoint de scene_encoder: {ckpt_path}")
+        raise FileNotFoundError(
+            f"No se encontró el checkpoint de scene_encoder: {ckpt_path}"
+        )
 
     ckpt = torch.load(ckpt_path, map_location=device or "cpu", weights_only=False)
     encoder = SceneEncoderPhi(
@@ -601,7 +672,7 @@ def load_pretrained_scene_encoder(
         k_stage1=int(ckpt.get("k_stage1", 16)),
         k_stage2=int(ckpt.get("k_stage2", 16)),
         pos_scale=float(ckpt.get("pos_scale", 0.1)),
-        num_freqs=int(ckpt.get("num_freqs", 10))
+        num_freqs=int(ckpt.get("num_freqs", 10)),
     )
     encoder.load_state_dict(ckpt["model_state_dict"])
     if device is not None:
@@ -616,6 +687,7 @@ def load_pretrained_scene_encoder(
 # ============================================================================
 # 6. Etapa 4: Grafo Local Heterogéneo \sigma (Escena Congelada + Estado UAV)
 # ============================================================================
+
 
 class _HeteroSigmaLayer(nn.Module):
     r"""
@@ -714,8 +786,7 @@ class LocalStateEncoderSigma(nn.Module):
     r"""
     Codificador de Estado Local Heterogéneo \sigma (Instant Policy, §3.2 y Apéndice C).
     Fusiona los M tokens geométricos locales de \phi_e (congelado) con el estado
-    propio del UAV (`vel_flu`, `flight_state`) sobre los 6 keypoints canónicos
-    en el marco Horizontal FLU.
+    propio del UAV (`vel_flu`, `flight_state`, `past_poses_flu`) sobre los 6 keypoints canónicos.
 
     Soporta tres modos de uso:
       1. `forward(...)`: sobre `(scene_centroids, scene_feats, vel_flu, flight_state)` -> `(B, 6, d_model)`.
@@ -736,6 +807,7 @@ class LocalStateEncoderSigma(nn.Module):
         k_scene_knn: int = 8,
         pos_scale: float = 0.1,
         num_freqs: int = 10,
+        num_past_poses: int = 8,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -744,28 +816,34 @@ class LocalStateEncoderSigma(nn.Module):
         self.k_scene_knn = int(k_scene_knn)
         self.pos_scale = float(pos_scale)
         self.num_freqs = int(num_freqs)
+        self.num_past_poses = max(0, int(num_past_poses))
+        self.past_dim = 4 * self.num_past_poses
 
         kp_xyz = get_uav_keypoints(dtype=torch.float32)  # (6, 3) en metros (s = 1.0)
         self.register_buffer("kp_xyz", kp_xyz, persistent=False)
 
-        # Aristas base uav -> uav (grafo completo dirigido sin auto-lazos: 6 * 5 = 30 aristas)
         u2u_src, u2u_dst = [], []
         for i in range(self.NUM_KEYPOINTS):
             for j in range(self.NUM_KEYPOINTS):
                 if i != j:
                     u2u_src.append(i)
                     u2u_dst.append(j)
-        self.register_buffer("u2u_src_base", torch.tensor(u2u_src, dtype=torch.long), persistent=False)
-        self.register_buffer("u2u_dst_base", torch.tensor(u2u_dst, dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "u2u_src_base", torch.tensor(u2u_src, dtype=torch.long), persistent=False
+        )
+        self.register_buffer(
+            "u2u_dst_base", torch.tensor(u2u_dst, dtype=torch.long), persistent=False
+        )
 
-        # Codificación Fourier 3D pura (6 * num_freqs = 60) para aristas y keypoints
-        self.pos_emb = SinusoidalPosEmb3D(dim=None, scale=self.pos_scale, num_freqs=self.num_freqs)
+        self.pos_emb = SinusoidalPosEmb3D(
+            dim=None, scale=self.pos_scale, num_freqs=self.num_freqs
+        )
         edge_dim = self.pos_emb.out_dim
 
         self.kp_id_emb = nn.Embedding(self.NUM_KEYPOINTS, self.d_model)
         self.kp_pos_proj = nn.Linear(edge_dim, self.d_model)
         self.state_mlp = nn.Sequential(
-            nn.Linear(4, self.d_model),
+            nn.Linear(4 + self.past_dim, self.d_model),
             nn.GELU(),
             nn.Linear(self.d_model, self.d_model),
         )
@@ -799,18 +877,20 @@ class LocalStateEncoderSigma(nn.Module):
             return edge_index, self.pos_emb(rel).to(dtype=dtype)
 
         k_eff = min(self.k_scene_knn, M - 1)
-        dists = torch.cdist(scene_centroids, scene_centroids, p=2.0)  # (B, M, M)
+        dists = torch.cdist(scene_centroids, scene_centroids, p=2.0)
         diag_mask = torch.eye(M, dtype=torch.bool, device=device).unsqueeze(0)
         dists = dists.masked_fill(diag_mask, float("inf"))
-        _, nbr_idx = torch.topk(dists, k=k_eff, dim=-1, largest=False)  # (B, M, k_eff)
+        _, nbr_idx = torch.topk(dists, k=k_eff, dim=-1, largest=False)
 
-        nbr_xyz = gather_points(scene_centroids, nbr_idx)  # (B, M, k_eff, 3)
-        rel_s2s = scene_centroids.unsqueeze(2) - nbr_xyz  # p_dst - p_src: (B, M, k_eff, 3)
+        nbr_xyz = gather_points(scene_centroids, nbr_idx)
+        rel_s2s = scene_centroids.unsqueeze(2) - nbr_xyz
         attr_s2s = self.pos_emb(rel_s2s).to(dtype=dtype).reshape(B * M * k_eff, -1)
 
         b_off = (torch.arange(B, device=device) * M).view(B, 1, 1)
         src = (b_off + nbr_idx).reshape(-1)
-        dst = (b_off + torch.arange(M, device=device).view(1, M, 1).expand(B, M, k_eff)).reshape(-1)
+        dst = (
+            b_off + torch.arange(M, device=device).view(1, M, 1).expand(B, M, k_eff)
+        ).reshape(-1)
         return torch.stack([src, dst], dim=0), attr_s2s
 
     @staticmethod
@@ -823,8 +903,12 @@ class LocalStateEncoderSigma(nn.Module):
         b_idx = torch.arange(batch_size, device=device).view(batch_size, 1, 1)
         m_idx = torch.arange(num_centroids, device=device).view(1, num_centroids, 1)
         k_idx = torch.arange(num_keypoints, device=device).view(1, 1, num_keypoints)
-        src = (b_idx * num_centroids + m_idx).expand(batch_size, num_centroids, num_keypoints)
-        dst = (b_idx * num_keypoints + k_idx).expand(batch_size, num_centroids, num_keypoints)
+        src = (b_idx * num_centroids + m_idx).expand(
+            batch_size, num_centroids, num_keypoints
+        )
+        dst = (b_idx * num_keypoints + k_idx).expand(
+            batch_size, num_centroids, num_keypoints
+        )
         return torch.stack([src.reshape(-1), dst.reshape(-1)], dim=0)
 
     def _build_u2u_edges(
@@ -835,14 +919,38 @@ class LocalStateEncoderSigma(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         device = kp_xyz.device
         E_u = self.u2u_src_base.numel()
-        b_off = (torch.arange(batch_size, device=device) * self.NUM_KEYPOINTS).unsqueeze(1)
+        b_off = (
+            torch.arange(batch_size, device=device) * self.NUM_KEYPOINTS
+        ).unsqueeze(1)
         src = (b_off + self.u2u_src_base.unsqueeze(0)).reshape(-1)
         dst = (b_off + self.u2u_dst_base.unsqueeze(0)).reshape(-1)
 
-        rel_base = kp_xyz[self.u2u_dst_base] - kp_xyz[self.u2u_src_base]  # (30, 3)
-        attr_base = self.pos_emb(rel_base).to(dtype=dtype)  # (30, edge_dim)
-        attr = attr_base.unsqueeze(0).expand(batch_size, E_u, -1).reshape(batch_size * E_u, -1)
+        rel_base = kp_xyz[self.u2u_dst_base] - kp_xyz[self.u2u_src_base]
+        attr_base = self.pos_emb(rel_base).to(dtype=dtype)
+        attr = (
+            attr_base.unsqueeze(0)
+            .expand(batch_size, E_u, -1)
+            .reshape(batch_size * E_u, -1)
+        )
         return torch.stack([src, dst], dim=0), attr
+
+    def _normalize_past_poses(
+        self,
+        past_poses_flu: Optional[torch.Tensor],
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if self.past_dim == 0:
+            return torch.zeros((batch_size, 0), device=device, dtype=dtype)
+        if past_poses_flu is None:
+            return torch.zeros((batch_size, self.past_dim), device=device, dtype=dtype)
+        p = past_poses_flu.reshape(batch_size, -1).to(device=device, dtype=dtype)
+        if p.shape[1] != self.past_dim:
+            raise ValueError(
+                f"past_poses_flu esperado {(batch_size, self.past_dim)}, recibido: {past_poses_flu.shape}"
+            )
+        return p
 
     def forward(
         self,
@@ -850,6 +958,7 @@ class LocalStateEncoderSigma(nn.Module):
         scene_feats: torch.Tensor,
         vel_flu: torch.Tensor,
         flight_state: torch.Tensor,
+        past_poses_flu: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if scene_centroids.ndim != 3 or scene_centroids.shape[-1] != 3:
             raise ValueError(
@@ -873,20 +982,22 @@ class LocalStateEncoderSigma(nn.Module):
                 f"flight_state esperado {(B, 1)}, recibido: {flight_state.shape}"
             )
 
-        kp_xyz = self.kp_xyz.to(device=device, dtype=scene_centroids.dtype)  # (6, 3)
+        kp_xyz = self.kp_xyz.to(device=device, dtype=scene_centroids.dtype)
         kp_ids = torch.arange(K, device=device)
         kp_pos_feat = self.kp_pos_proj(self.pos_emb(kp_xyz).to(dtype=dtype))
-        kp_base = self.kp_id_emb(kp_ids) + kp_pos_feat  # (6, d_model)
+        kp_base = self.kp_id_emb(kp_ids) + kp_pos_feat
 
-        proprio = torch.cat([vel_flu.to(dtype=dtype), flight_state.to(dtype=dtype)], dim=-1)
-        state_feat = self.state_mlp(proprio).unsqueeze(1)  # (B, 1, d_model)
+        past_feat = self._normalize_past_poses(past_poses_flu, B, device, dtype)
+        proprio = torch.cat(
+            [vel_flu.to(dtype=dtype), flight_state.to(dtype=dtype), past_feat], dim=-1
+        )
+        state_feat = self.state_mlp(proprio).unsqueeze(1)
 
-        x_uav = self.kp_in_norm(kp_base.unsqueeze(0) + state_feat)  # (B, 6, d_model)
-        x_scene = self.scene_norm(scene_feats)  # (B, M, d_model)
+        x_uav = self.kp_in_norm(kp_base.unsqueeze(0) + state_feat)
+        x_scene = self.scene_norm(scene_feats)
 
-        # Aristas heterogéneas (todas con desplazamientos relativos p_dst - p_src en Horizontal FLU)
         edge_s2s, attr_s2s = self._build_scene_knn_edges(scene_centroids, dtype=dtype)
-        rel_s2u = kp_xyz.view(1, 1, K, 3) - scene_centroids.unsqueeze(2)  # (B, M, 6, 3)
+        rel_s2u = kp_xyz.view(1, 1, K, 3) - scene_centroids.unsqueeze(2)
         attr_s2u = self.pos_emb(rel_s2u).to(dtype=dtype).reshape(B * M * K, -1)
         edge_s2u = self._build_bipartite_edge_index(B, M, K, device=device)
         edge_u2u, attr_u2u = self._build_u2u_edges(B, kp_xyz, dtype=dtype)
@@ -914,18 +1025,17 @@ class LocalStateEncoderSigma(nn.Module):
         cloud: torch.Tensor,
         vel_flu: torch.Tensor,
         flight_state: torch.Tensor,
+        past_poses_flu: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        r"""
-        Ejecuta \phi_e congelado bajo `torch.no_grad()` y aplica \sigma.
-        Retorna `(kp_feats, centroids, scene_feats)` para poder reutilizar
-        `(centroids, scene_feats)` directamente en `encode_imagined_actions` (Etapa 5).
-        """
+        r"""Ejecuta \phi_e congelado bajo `torch.no_grad()` y aplica \sigma."""
         if scene_encoder.training:
             scene_encoder.eval()
         with torch.no_grad():
             centroids, feats = scene_encoder(cloud)
         c_det, f_det = centroids.detach(), feats.detach()
-        kp_feats = self.forward(c_det, f_det, vel_flu, flight_state)
+        kp_feats = self.forward(
+            c_det, f_det, vel_flu, flight_state, past_poses_flu=past_poses_flu
+        )
         return kp_feats, c_det, f_det
 
     def encode_imagined_actions(
@@ -935,58 +1045,79 @@ class LocalStateEncoderSigma(nn.Module):
         action_cum_se3: torch.Tensor,
         action_vel_flu: torch.Tensor,
         action_flight_state: torch.Tensor,
+        action_past_poses_flu: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        r"""
-        Evalúa \sigma(\mathcal{G}_l^a) sobre T poses futuras candidatas `action_cum_se3`
-        `(B, T, 4, 4)` (Instant Policy, Ec. 6 y Apéndice E), proyectando los M centroides
-        al marco Horizontal FLU de cada pose futura mediante T_{EA}^{-1} c_i.
-        Retorna: `(B, T, 6, d_model)`.
-        """
+        r"""Evalúa \sigma(\mathcal{G}_l^a) sobre T poses futuras candidatas `(B, T, 4, 4)`."""
         B, T, _, _ = action_cum_se3.shape
         M = scene_centroids.shape[1]
 
-        T_inv = invert_se3(action_cum_se3)  # (B, T, 4, 4)
-        R_inv = T_inv[..., :3, :3]  # (B, T, 3, 3)
-        t_inv = T_inv[..., :3, 3]   # (B, T, 3)
+        T_inv = invert_se3(action_cum_se3)
+        R_inv = T_inv[..., :3, :3]
+        t_inv = T_inv[..., :3, 3]
 
         c_exp = scene_centroids.unsqueeze(1).expand(B, T, M, 3)
         c_in_k = torch.matmul(c_exp, R_inv.transpose(-1, -2)) + t_inv.unsqueeze(2)
         f_exp = scene_feats.unsqueeze(1).expand(B, T, M, self.d_model)
+        past_flat = (
+            action_past_poses_flu.reshape(B * T, self.past_dim)
+            if (action_past_poses_flu is not None and self.past_dim > 0)
+            else None
+        )
 
         kp_feats = self.forward(
             c_in_k.reshape(B * T, M, 3),
             f_exp.reshape(B * T, M, self.d_model),
             action_vel_flu.reshape(B * T, 3),
             action_flight_state.reshape(B * T, 1),
+            past_poses_flu=past_flat,
         )
         return kp_feats.reshape(B, T, self.NUM_KEYPOINTS, self.d_model)
 
     def encode_demo_sequence(
         self,
         scene_encoder: SceneEncoderPhi,
-        demo_clouds: torch.Tensor,
+        demo_clouds: Optional[torch.Tensor],
         demo_vel_flu: torch.Tensor,
         demo_flight_state: torch.Tensor,
         demo_mask: Optional[torch.Tensor] = None,
         chunk_size: int = 64,
+        demo_past_poses_flu: Optional[torch.Tensor] = None,
+        demo_centroids: Optional[torch.Tensor] = None,
+        demo_scene_feats: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         r"""
-        Codifica un lote de secuencias de demostración `(B, N_demos, L, ...)`
-        produciendo `(B, N_demos, L, 6, d_model)`. Evalúa únicamente keyframes
-        válidos cuando `demo_mask` contiene padding y deja en cero exacto el resto.
+        Codifica demos `(B, N_demos, L, ...)` -> `(B, N_demos, L, 6, d_model)`.
+        Si se proveen `demo_centroids` y `demo_scene_feats` pre-cacheados, omite `scene_encoder`.
         """
-        if demo_clouds.ndim != 5 or demo_clouds.shape[-1] != 3:
-            raise ValueError(
-                f"demo_clouds esperado (B, N_demos, L, N_pts, 3), recibido: {demo_clouds.shape}"
-            )
-        B, N_demos, L, N_pts, _ = demo_clouds.shape
+        use_precomputed = (demo_centroids is not None) and (
+            demo_scene_feats is not None
+        )
+        if not use_precomputed:
+            if (
+                demo_clouds is None
+                or demo_clouds.ndim != 5
+                or demo_clouds.shape[-1] != 3
+            ):
+                shape = None if demo_clouds is None else demo_clouds.shape
+                raise ValueError(
+                    f"demo_clouds esperado (B, N_demos, L, N_pts, 3) o tokens pre-cacheados, recibido: {shape}"
+                )
+            B, N_demos, L, N_pts, _ = demo_clouds.shape
+        else:
+            assert demo_centroids is not None and demo_scene_feats is not None
+            B, N_demos, L, M, _ = demo_centroids.shape
+
         total_frames = B * N_demos * L
-        device = demo_clouds.device
+        device = demo_vel_flu.device
         dtype = demo_vel_flu.dtype
 
-        clouds_flat = demo_clouds.reshape(total_frames, N_pts, 3)
         vel_flat = demo_vel_flu.reshape(total_frames, 3)
         fs_flat = demo_flight_state.reshape(total_frames, 1)
+        past_flat = (
+            demo_past_poses_flu.reshape(total_frames, self.past_dim)
+            if (demo_past_poses_flu is not None and self.past_dim > 0)
+            else None
+        )
 
         if demo_mask is not None:
             if demo_mask.shape != (B, N_demos, L):
@@ -1005,23 +1136,33 @@ class LocalStateEncoderSigma(nn.Module):
         if valid_idx.numel() == 0:
             return out_flat.reshape(B, N_demos, L, self.NUM_KEYPOINTS, self.d_model)
 
-        if scene_encoder.training:
-            scene_encoder.eval()
-
-        v_clouds = clouds_flat[valid_idx]
-        centroids_list, feats_list = [], []
-        with torch.no_grad():
-            for start in range(0, v_clouds.shape[0], chunk_size):
-                end = min(start + chunk_size, v_clouds.shape[0])
-                c_chunk, f_chunk = scene_encoder(v_clouds[start:end])
-                centroids_list.append(c_chunk.detach())
-                feats_list.append(f_chunk.detach())
+        if use_precomputed:
+            assert demo_centroids is not None and demo_scene_feats is not None
+            c_valid = demo_centroids.reshape(total_frames, M, 3)[valid_idx].detach()
+            f_valid = demo_scene_feats.reshape(total_frames, M, self.d_model)[
+                valid_idx
+            ].detach()
+        else:
+            assert demo_clouds is not None
+            if scene_encoder.training:
+                scene_encoder.eval()
+            v_clouds = demo_clouds.reshape(total_frames, N_pts, 3)[valid_idx]
+            centroids_list, feats_list = [], []
+            with torch.no_grad():
+                for start in range(0, v_clouds.shape[0], chunk_size):
+                    end = min(start + chunk_size, v_clouds.shape[0])
+                    c_chunk, f_chunk = scene_encoder(v_clouds[start:end])
+                    centroids_list.append(c_chunk.detach())
+                    feats_list.append(f_chunk.detach())
+            c_valid = torch.cat(centroids_list, dim=0)
+            f_valid = torch.cat(feats_list, dim=0)
 
         v_out = self.forward(
-            torch.cat(centroids_list, dim=0),
-            torch.cat(feats_list, dim=0),
+            c_valid,
+            f_valid,
             vel_flat[valid_idx],
             fs_flat[valid_idx],
+            past_poses_flu=(past_flat[valid_idx] if past_flat is not None else None),
         )
         out_flat[valid_idx] = v_out.to(dtype=dtype)
         return out_flat.reshape(B, N_demos, L, self.NUM_KEYPOINTS, self.d_model)

@@ -17,11 +17,11 @@ if str(PKG_ROOT) not in sys.path:
 torch = pytest.importorskip("torch")
 pytest.importorskip("torch_geometric")
 
-from uav_ip.icil.dataset import (   # noqa: E402
+from uav_ip.icil.dataset import (  # noqa: E402
     collate_icil_batch,
     InContextDataset,
 )
-from uav_ip.icil.geometry import  (   # noqa: E402
+from uav_ip.icil.geometry import (  # noqa: E402
     compute_keypoint_flow,
     incremental_to_cumulative,
     invert_se3,
@@ -45,7 +45,9 @@ CKPT_PATH = REPO_ROOT / "checkpoints" / "scene_encoder.pt"
 
 def _load_frozen_phi_e(num_centroids: int = 32, d_model: int = 128) -> SceneEncoderPhi:
     if CKPT_PATH.is_file() and num_centroids == 32 and d_model == 128:
-        enc, _ = load_pretrained_scene_encoder(CKPT_PATH, device=torch.device("cpu"), freeze=True)
+        enc, _ = load_pretrained_scene_encoder(
+            CKPT_PATH, device=torch.device("cpu"), freeze=True
+        )
     else:
         enc = SceneEncoderPhi(num_centroids=num_centroids, d_model=d_model)
         enc.eval()
@@ -60,7 +62,11 @@ def _load_frozen_phi_e(num_centroids: int = 32, d_model: int = 128) -> SceneEnco
             out_c, out_f = [], []
             for i in range(cloud.shape[0]):
                 flat = cloud[i].reshape(-1)
-                key = (cloud[i].shape, float(flat.sum().item()), tuple(flat[::64].tolist()))
+                key = (
+                    cloud[i].shape,
+                    float(flat.sum().item()),
+                    tuple(flat[::64].tolist()),
+                )
                 if key not in cache:
                     c_i, f_i = orig_forward(cloud[i : i + 1], deterministic_fps=True)
                     cache[key] = (c_i[0].detach(), f_i[0].detach())
@@ -112,8 +118,12 @@ def test_phi_and_psi_shapes_and_gradients() -> None:
     demo_fs = torch.ones(B, N_demos, L, 1)
     demo_mask = torch.ones(B, N_demos, L, dtype=torch.bool)
 
-    live_kp, live_c, live_f = sigma.encode_observation(scene_enc, live_cloud, live_vel, live_fs)
-    demo_kp = sigma.encode_demo_sequence(scene_enc, demo_clouds, demo_vel, demo_fs, demo_mask)
+    live_kp, live_c, live_f = sigma.encode_observation(
+        scene_enc, live_cloud, live_vel, live_fs
+    )
+    demo_kp = sigma.encode_demo_sequence(
+        scene_enc, demo_clouds, demo_vel, demo_fs, demo_mask
+    )
 
     z_live = phi(live_kp, demo_kp, demo_poses, demo_mask=demo_mask)
     assert z_live.shape == (B, 6, d_model)
@@ -139,7 +149,9 @@ def test_phi_and_psi_shapes_and_gradients() -> None:
         for name, p in mod.named_parameters():
             assert p.grad is not None, f"Falta gradiente en {mod_name}.{name}"
             assert torch.isfinite(p.grad).all(), f"NaN/Inf en {mod_name}.{name}"
-            assert p.grad.abs().sum().item() > 0.0, f"Gradiente cero en {mod_name}.{name}"
+            assert p.grad.abs().sum().item() > 0.0, (
+                f"Gradiente cero en {mod_name}.{name}"
+            )
 
 
 def test_context_cache_and_padding_isolation() -> None:
@@ -200,7 +212,12 @@ def test_ddim_svd_oracle_reconstruction() -> None:
     gt_vec4[0].zero_()  # Caso reposo exacto I_4
     gt_delta_se3 = vec4_to_se3(gt_vec4)
 
-    schedule = torch.linspace(model.num_train_timesteps - 1, 0, steps=8).round().to(torch.long).tolist()
+    schedule = (
+        torch.linspace(model.num_train_timesteps - 1, 0, steps=8)
+        .round()
+        .to(torch.long)
+        .tolist()
+    )
     u_norm = torch.randn(3, 8, 4)
     fs_norm = torch.randn(3, 8, 1)
     pred_delta_se3 = vec4_to_se3(u_norm * model.action_scale)
@@ -251,15 +268,23 @@ def test_dorado_overfit_single_episode() -> None:
             "demo_vel_flu": torch.randn(1, 5, 3),
             "demo_flight_state": torch.ones(1, 5, 1),
             "demo_mask": torch.ones(1, 5, dtype=torch.bool),
-            "gt_delta_se3": vec4_to_se3(torch.tensor([0.15, 0.04, -0.02, 0.05]).expand(8, 4)),
+            "gt_delta_se3": vec4_to_se3(
+                torch.tensor([0.15, 0.04, -0.02, 0.05]).expand(8, 4)
+            ),
             "gt_flight_state": torch.ones(8, 1),
             "action_valid_mask": torch.ones(8, dtype=torch.bool),
         }
         s_fly = base
-        s_land = {**base, "live_cloud": torch.randn(2048, 3), "gt_flight_state": torch.zeros(8, 1)}
+        s_land = {
+            **base,
+            "live_cloud": torch.randn(2048, 3),
+            "gt_flight_state": torch.zeros(8, 1),
+        }
 
     eval_batch = collate_icil_batch([s_fly, s_land])
-    train_batch = collate_icil_batch([s_fly, s_land, s_fly, s_land])  # B=4 para cubrir ruido bajo y alto
+    train_batch = collate_icil_batch(
+        [s_fly, s_land, s_fly, s_land]
+    )  # B=4 para cubrir ruido bajo y alto
 
     torch.manual_seed(2025)
     model = InstantPolicyNet(
@@ -271,7 +296,9 @@ def test_dorado_overfit_single_episode() -> None:
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=8e-4, weight_decay=1e-4)
     num_steps = 300
-    scheduler = _make_warmup_cosine_scheduler(optimizer, num_steps=num_steps, warmup_steps=20)
+    scheduler = _make_warmup_cosine_scheduler(
+        optimizer, num_steps=num_steps, warmup_steps=20
+    )
 
     loss_history = []
     flow_history = []
@@ -289,23 +316,39 @@ def test_dorado_overfit_single_episode() -> None:
     final_loss = sum(loss_history[-10:]) / 10.0
     init_flow = sum(flow_history[:10]) / 10.0
     final_flow = sum(flow_history[-10:]) / 10.0
-    assert final_loss < 0.30 * init_loss, f"Loss no convergió: {init_loss:.4f} -> {final_loss:.4f}"
-    assert final_flow < 0.30 * init_flow, f"Flow loss no convergió: {init_flow:.4f} -> {final_flow:.4f}"
+    assert final_loss < 0.30 * init_loss, (
+        f"Loss no convergió: {init_loss:.4f} -> {final_loss:.4f}"
+    )
+    assert final_flow < 0.30 * init_flow, (
+        f"Flow loss no convergió: {init_flow:.4f} -> {final_flow:.4f}"
+    )
 
     model.eval()
     torch.manual_seed(42)
     ctx = model.encode_context(
-        eval_batch["demo_clouds"],
+        eval_batch.get("demo_clouds"),
         eval_batch["demo_poses_se3"],
         eval_batch["demo_vel_flu"],
         eval_batch["demo_flight_state"],
-        eval_batch["demo_mask"],
+        demo_mask=eval_batch["demo_mask"],
+        demo_past_poses_flu=eval_batch.get("demo_past_poses_flu"),
+        demo_actions=eval_batch.get("demo_actions"),
+        demo_arc_progress=eval_batch.get("demo_arc_progress"),
+        demo_total_arc=eval_batch.get("demo_total_arc"),
+    )
+    live_prog = (
+        eval_batch["live_arc_m"].reshape(-1)
+        / eval_batch["demo_total_arc"].mean(dim=-1).clamp(min=1.0)
+        if ("live_arc_m" in eval_batch and "demo_total_arc" in eval_batch)
+        else None
     )
     pred_dT, pred_fs = model.predict_actions(
         eval_batch["live_cloud"],
         eval_batch["live_vel_flu"],
         eval_batch["live_flight_state"],
         ctx_cache=ctx,
+        live_past_poses_flu=eval_batch.get("live_past_poses_flu"),
+        live_progress=live_prog,
         num_ddim_steps=8,
     )
 
@@ -315,7 +358,12 @@ def test_dorado_overfit_single_episode() -> None:
 
     trans_err = torch.linalg.norm(pred_v[:, :3] - gt_v[:, :3], dim=-1).mean().item()
     yaw_err = wrap_angle(pred_v[:, 3] - gt_v[:, 3]).abs().mean().item()
-    fs_acc = ((pred_fs[valid] > 0.5) == (eval_batch["gt_flight_state"][valid] > 0.5)).float().mean().item()
+    fs_acc = (
+        ((pred_fs[valid] > 0.5) == (eval_batch["gt_flight_state"][valid] > 0.5))
+        .float()
+        .mean()
+        .item()
+    )
 
     print(
         f"[Test Dorado #1 - Overfit] flow={init_flow:.4f}->{final_flow:.4f} | "
@@ -338,16 +386,36 @@ def test_dorado_context_swap_lateral_sign() -> None:
     torch.manual_seed(777)
     # Escena mundo: poste cilíndrico en (2.5, 0.0) + suelo en z = -1.5 m (512 puntos)
     theta = torch.rand(256) * (2.0 * math.pi)
-    pole = torch.stack([2.5 + 0.2 * torch.cos(theta), 0.2 * torch.sin(theta), torch.linspace(-1.5, 1.5, 256)], dim=-1)
-    ground = torch.stack([torch.empty(256).uniform_(-1.0, 6.0), torch.empty(256).uniform_(-3.5, 3.5), torch.full((256,), -1.5)], dim=-1)
+    pole = torch.stack(
+        [
+            2.5 + 0.2 * torch.cos(theta),
+            0.2 * torch.sin(theta),
+            torch.linspace(-1.5, 1.5, 256),
+        ],
+        dim=-1,
+    )
+    ground = torch.stack(
+        [
+            torch.empty(256).uniform_(-1.0, 6.0),
+            torch.empty(256).uniform_(-3.5, 3.5),
+            torch.full((256,), -1.5),
+        ],
+        dim=-1,
+    )
     world_pts = torch.cat([pole, ground], dim=0)
 
     def _to_flu(poses_we: torch.Tensor) -> torch.Tensor:
         T_ew = invert_se3(poses_we)
-        pts = world_pts.view(*([1] * (poses_we.ndim - 2)), 512, 3).expand(*poses_we.shape[:-2], 512, 3)
-        return torch.matmul(pts, T_ew[..., :3, :3].transpose(-1, -2)) + T_ew[..., :3, 3].unsqueeze(-2)
+        pts = world_pts.view(*([1] * (poses_we.ndim - 2)), 512, 3).expand(
+            *poses_we.shape[:-2], 512, 3
+        )
+        return torch.matmul(pts, T_ew[..., :3, :3].transpose(-1, -2)) + T_ew[
+            ..., :3, 3
+        ].unsqueeze(-2)
 
-    live_cloud = _to_flu(vec4_to_se3(torch.zeros(4)))  # UAV en el origen mirando al poste
+    live_cloud = _to_flu(
+        vec4_to_se3(torch.zeros(4))
+    )  # UAV en el origen mirando al poste
     live_vel = torch.tensor([1.5, 0.0, 0.0])
     live_fs = torch.tensor([1.0])
 
@@ -361,7 +429,11 @@ def test_dorado_context_swap_lateral_sign() -> None:
             yaw = torch.atan((amp * 0.5 * math.pi / 3.0) * torch.sin(math.pi * s))
             poses = vec4_to_se3(torch.stack([x, y, torch.zeros_like(s), yaw], dim=-1))
             vels = torch.stack(
-                [torch.full((5,), 1.5), 0.35 * sign * torch.sin(math.pi * s), torch.zeros(5)],
+                [
+                    torch.full((5,), 1.5),
+                    0.35 * sign * torch.sin(math.pi * s),
+                    torch.zeros(5),
+                ],
                 dim=-1,
             )
             demos_c.append(_to_flu(poses))
@@ -399,7 +471,9 @@ def test_dorado_context_swap_lateral_sign() -> None:
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=8e-4, weight_decay=1e-4)
     num_steps = 300
-    scheduler = _make_warmup_cosine_scheduler(optimizer, num_steps=num_steps, warmup_steps=20)
+    scheduler = _make_warmup_cosine_scheduler(
+        optimizer, num_steps=num_steps, warmup_steps=20
+    )
 
     for _ in range(num_steps):
         optimizer.zero_grad(set_to_none=True)
@@ -427,11 +501,19 @@ def test_dorado_context_swap_lateral_sign() -> None:
 
     torch.manual_seed(888)
     dT_left, _ = model.predict_actions(
-        live_cloud.unsqueeze(0), live_vel.unsqueeze(0), live_fs.unsqueeze(0), ctx_cache=ctx_left, num_ddim_steps=8
+        live_cloud.unsqueeze(0),
+        live_vel.unsqueeze(0),
+        live_fs.unsqueeze(0),
+        ctx_cache=ctx_left,
+        num_ddim_steps=8,
     )
     torch.manual_seed(888)
     dT_right, _ = model.predict_actions(
-        live_cloud.unsqueeze(0), live_vel.unsqueeze(0), live_fs.unsqueeze(0), ctx_cache=ctx_right, num_ddim_steps=8
+        live_cloud.unsqueeze(0),
+        live_vel.unsqueeze(0),
+        live_fs.unsqueeze(0),
+        ctx_cache=ctx_right,
+        num_ddim_steps=8,
     )
 
     v_left = se3_to_vec4(dT_left[0])
@@ -452,3 +534,54 @@ def test_dorado_context_swap_lateral_sign() -> None:
     assert dy_left > 0.05 and dy_right < -0.05
     assert dyaw_left > 0.03 and dyaw_right < -0.03
     assert y_end_left > 0.40 and y_end_right < -0.40
+
+
+def test_past_history_progress_and_precomputed_demo_cache() -> None:
+    """Verifica invariancia SE(3) de past_poses_flu y equivalencia exacta del pre-caché demo de phi_e."""
+    from uav_ip.icil.dataset import compute_arc_length, compute_past_poses_flu
+
+    torch.manual_seed(123)
+    seq = vec4_to_se3(torch.randn(20, 4) * torch.tensor([2.0, 2.0, 0.5, 0.8]))
+    G = vec4_to_se3(torch.tensor([12.5, -7.3, 3.1, 1.4]))
+    seq_g = torch.matmul(G.unsqueeze(0), seq)
+
+    h1 = compute_past_poses_flu(seq, seq[15], 15, num_past_poses=8, past_stride=2)
+    h2 = compute_past_poses_flu(seq_g, seq_g[15], 15, num_past_poses=8, past_stride=2)
+    assert torch.allclose(h1, h2, atol=1e-5)
+
+    p1 = seq[:, :3, 3]
+    p2 = seq_g[:, :3, 3]
+    assert torch.allclose(compute_arc_length(p1), compute_arc_length(p2), atol=1e-4)
+
+    enc = SceneEncoderPhi(num_centroids=16, d_model=64, num_mid_points=64)
+    enc.eval()
+    for p in enc.parameters():
+        p.requires_grad = False
+    sigma = LocalStateEncoderSigma(
+        d_model=64, num_heads=4, num_layers=2, k_scene_knn=6, num_past_poses=8
+    )
+    sigma.eval()
+
+    clouds = torch.randn(2, 2, 4, 128, 3)
+    vels = torch.randn(2, 2, 4, 3)
+    fss = torch.ones(2, 2, 4, 1)
+    mask = torch.ones(2, 2, 4, dtype=torch.bool)
+    mask[0, 1, 3] = False
+    past = torch.randn(2, 2, 4, 32)
+
+    with torch.no_grad():
+        c_flat, f_flat = enc(clouds.reshape(-1, 128, 3))
+        out_raw = sigma.encode_demo_sequence(
+            enc, clouds, vels, fss, demo_mask=mask, demo_past_poses_flu=past
+        )
+        out_cached = sigma.encode_demo_sequence(
+            enc,
+            None,
+            vels,
+            fss,
+            demo_mask=mask,
+            demo_past_poses_flu=past,
+            demo_centroids=c_flat.reshape(2, 2, 4, 16, 3),
+            demo_scene_feats=f_flat.reshape(2, 2, 4, 16, 64),
+        )
+    assert torch.allclose(out_raw, out_cached, atol=1e-5)

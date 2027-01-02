@@ -53,7 +53,10 @@ Este documento registra de forma cronológica y trazable todas las corridas de e
 | 03 | `0.0521` | `0.0231` | `0.0277` | `0.0063` | — | — | — | — | `607.6` | — |
 | 04 | `0.0477` | `0.0223` | `0.0243` | `0.0056` | — | — | — | — | `603.9` | — |
 | 05 | `0.0445` | `0.0215` | `0.0219` | `0.0051` | `0.0%` (`0/30`) | `3.999` | `0.914` | `212.5` | `986.7` | Val `~381 s` |
-| 06 | `0.0418` | `0.0205` | `0.0203` | `0.0048` | — | — | — | — | `604.3` | Desconexión Colab; reanudado con `python3 -u ... --resume` |
+| 06 | `0.0418` | `0.0205` | `0.0203` | `0.0048` | — | — | — | — | `604.3` | — |
+| 07 | `0.0391` | `0.0194` | `0.0187` | `0.0047` | — | — | — | — | `606.2` | — |
+| 08 | `0.0377` | `0.0188` | `0.0180` | `0.0046` | — | — | — | — | `607.7` | — |
+| 09 | `0.0355` | `0.0179` | `0.0168` | `0.0043` | — | — | — | — | `610.2` | Interrupción durante val Ep 10; reanudado con `python3 -u ... --resume` |
 | 10 | `0.0340` | `0.0171` | `0.0162` | `0.0037` | `3.3%` (`1/30`) | `3.731` | `5.786` | `210.3` | `1150.3` | Val `~545 s` |
 | 11 | `0.0326` | `0.0163` | `0.0154` | `0.0044` | — | — | — | — | `606.5` | — |
 | 12 | `0.0307` | `0.0154` | `0.0145` | `0.0036` | — | — | — | — | `613.9` | — |
@@ -106,7 +109,8 @@ Detener la Corrida #1 en la Época 15 (conservando el checkpoint baseline para c
 
 ## 4. Corrida #2 — Fase 1 (`--phase kinematic`) con los 3 Ajustes Quirúrgicos $SE(3)$ *(Pendiente)*
 
-- **Entorno previsto:** Google Colab GPU (`device=cuda`).
+- **Entorno previsto:** Google Colab GPU (`device=cuda`) mediante [UAV_IP_Train_v2.ipynb](file:///home/gabrielq/ros2_ws/colab_notebooks/UAV_IP_Train_v2.ipynb).
+- **Estado:** Código y notebook preparados; **ejecución aún pendiente**.
 - **Configuración prevista:** `M=32`, `d_model=128`, `num_heads=4`, `num_layers=2`, `N_demos=2`, **`L=20` (uniforme en arco)**, `max_keyframes=24`, **`H_p=8`**, **`past_stride=3`**, `T=8`, `action_stride=1`, `T_exec=4`, `K=8` DDIM, `batch_size=64`, `steps_per_epoch=600`, `lr=3e-4`, `ema_decay=0.995`, `demo_dropout_prob=0.20`, `flight_state_flip_prob=0.10`, pre-caché $\phi_e$ demo activo, jitter $\hat{\tau}_{\text{live}} \in [-0.05, +0.05]$.
 - **Comando Colab sugerido:**
   ```bash

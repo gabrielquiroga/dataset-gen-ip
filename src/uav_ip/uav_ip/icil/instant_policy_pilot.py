@@ -29,7 +29,12 @@ from scipy.interpolate import PchipInterpolator
 import torch
 import yaml
 
-from uav_ip.icil.dataset import select_keyframe_indices
+from uav_ip.icil.dataset import (
+    compute_arc_length,
+    compute_past_poses_flu,
+    extract_keyframe_actions,
+    select_keyframe_indices,
+)
 from uav_ip.icil.geometry import se3_to_vec4, vec4_to_se3
 from uav_ip.icil.policy_net import InstantPolicyNet
 from uav_ip.icil.scene_encoder import SceneEncoderPhi
@@ -75,6 +80,8 @@ def load_policy_from_checkpoint(
         horizon=int(cfg.get("horizon", 8)),
         action_stride=int(cfg.get("action_stride", 1)),
         dt=float(cfg.get("dt", 0.1)),
+        num_past_poses=int(cfg.get("num_past_poses", 0)),
+        past_stride=int(cfg.get("past_stride", 3)),
         num_train_timesteps=int(cfg.get("num_train_timesteps", 100)),
         action_scale=cfg.get("action_scale", (0.60, 0.60, 0.40, 0.50)),
         demo_dropout_prob=0.0,
@@ -87,8 +94,12 @@ def load_policy_from_checkpoint(
 def load_demos_from_directory(
     demos_dir: Union[Path, str],
     num_demos: int = 2,
-    num_keyframes: Union[int, str] = 10,
-    max_keyframes: int = 16,
+    num_keyframes: Union[int, str] = 20,
+    max_keyframes: int = 24,
+    horizon: int = 8,
+    action_stride: int = 1,
+    num_past_poses: int = 8,
+    past_stride: int = 3,
     exclude_ep_dir: Optional[Path] = None,
 ) -> Dict[str, torch.Tensor]:
     """Carga `N_demos` episodios aceptados (`episode_*/heterodata.pt`) para `encode_context` (`B=1`)."""
@@ -113,10 +124,14 @@ def load_demos_from_directory(
     filtered = [pt for pt in valid_pts if excl is None or pt.parent.resolve() != excl]
     candidates = filtered or valid_pts
     if not candidates:
-        raise FileNotFoundError(f"No se encontraron demostraciones aceptadas en: {base}")
+        raise FileNotFoundError(
+            f"No se encontraron demostraciones aceptadas en: {base}"
+        )
 
     chosen = [candidates[k % len(candidates)] for k in range(max(1, int(num_demos)))]
     clouds, poses, vels, fss, masks = [], [], [], [], []
+    pasts, actions, arc_progs, total_arcs = [], [], [], []
+
     for pt in chosen:
         data = torch.load(pt, map_location="cpu", weights_only=False)
         ag = data["agent"]
@@ -126,18 +141,57 @@ def load_demos_from_directory(
         pose_se3 = ag.pose_se3.to(torch.float32)
         vel_flu = ag.vel_flu.to(torch.float32)
         fs = ag.flight_state.to(torch.float32)
+        action_se3 = ag.action_se3.to(torch.float32)
 
-        if isinstance(num_keyframes, int) and hasattr(ag, "keyframe_indices") and int(ag.keyframe_indices.numel()) == int(num_keyframes):
-            kf_idx = ag.keyframe_indices.to(torch.long)
-            kf_mask = torch.ones(int(num_keyframes), dtype=torch.bool)
+        kf_idx, kf_mask = select_keyframe_indices(
+            pos_enu,
+            yaw_enu,
+            fs,
+            num_keyframes=num_keyframes,
+            max_keyframes=max_keyframes,
+        )
+        arc_len = compute_arc_length(pos_enu)
+        denom = max(float(arc_len[-1].item()) if arc_len.numel() > 0 else 1.0, 1.0)
+        prog = (arc_len[kf_idx] / denom).clamp(0.0, 1.0) * kf_mask.to(torch.float32)
+
+        ep_tmp = {
+            "T_ep": int(pos_enu.shape[0]),
+            "pose_se3": pose_se3,
+            "flight_state": fs,
+            "action_se3": action_se3,
+        }
+        d_act = extract_keyframe_actions(
+            ep_tmp, kf_idx, kf_mask, horizon=horizon, action_stride=action_stride
+        )
+
+        if num_past_poses > 0:
+            d_past = torch.stack(
+                [
+                    compute_past_poses_flu(
+                        pose_se3,
+                        pose_se3[int(kf_idx[l_i].item())],
+                        int(kf_idx[l_i].item()),
+                        num_past_poses=num_past_poses,
+                        past_stride=past_stride,
+                    )
+                    if bool(kf_mask[l_i].item())
+                    else torch.zeros((4 * num_past_poses,), dtype=torch.float32)
+                    for l_i in range(int(kf_idx.numel()))
+                ],
+                dim=0,
+            )
         else:
-            kf_idx, kf_mask = select_keyframe_indices(pos_enu, yaw_enu, fs, num_keyframes=num_keyframes, max_keyframes=max_keyframes)
+            d_past = torch.zeros((int(kf_idx.numel()), 0), dtype=torch.float32)
 
         clouds.append(scene_pos[kf_idx])
         poses.append(pose_se3[kf_idx])
         vels.append(vel_flu[kf_idx])
         fss.append(fs[kf_idx])
         masks.append(kf_mask)
+        pasts.append(d_past)
+        actions.append(d_act)
+        arc_progs.append(prog)
+        total_arcs.append(torch.tensor(denom, dtype=torch.float32))
 
     return {
         "demo_clouds": torch.stack(clouds, dim=0).unsqueeze(0),
@@ -145,6 +199,10 @@ def load_demos_from_directory(
         "demo_vel_flu": torch.stack(vels, dim=0).unsqueeze(0),
         "demo_flight_state": torch.stack(fss, dim=0).unsqueeze(0),
         "demo_mask": torch.stack(masks, dim=0).unsqueeze(0),
+        "demo_past_poses_flu": torch.stack(pasts, dim=0).unsqueeze(0),
+        "demo_actions": torch.stack(actions, dim=0).unsqueeze(0),
+        "demo_arc_progress": torch.stack(arc_progs, dim=0).unsqueeze(0),
+        "demo_total_arc": torch.stack(total_arcs, dim=0).unsqueeze(0),
     }
 
 
@@ -168,7 +226,15 @@ def build_receding_horizon_spline(
     """Integra los `T` pasos incrementales en ENU y ajusta splines PCHIP evaluables a 50 Hz."""
     T = int(pred_delta_se3.shape[0])
     curr_T = vec4_to_se3(
-        torch.tensor([float(pos0_enu[0]), float(pos0_enu[1]), float(pos0_enu[2]), float(yaw0_enu)], dtype=torch.float64)
+        torch.tensor(
+            [
+                float(pos0_enu[0]),
+                float(pos0_enu[1]),
+                float(pos0_enu[2]),
+                float(yaw0_enu),
+            ],
+            dtype=torch.float64,
+        )
     )
     pts = [[float(pos0_enu[0]), float(pos0_enu[1]), float(pos0_enu[2])]]
     yaws = [float(yaw0_enu)]
@@ -186,7 +252,10 @@ def build_receding_horizon_spline(
         if s_hat < 0.5:
             nx, ny, nyaw = cx, cy, cyaw
             dz = nz - cz
-            nz = max(z_min_m, nz if dz <= -0.20 * dt_step else (cz - landing_descent_mps * dt_step))
+            nz = max(
+                z_min_m,
+                nz if dz <= -0.20 * dt_step else (cz - landing_descent_mps * dt_step),
+            )
         else:
             nz = max(z_min_m, nz)
 
@@ -203,8 +272,13 @@ def build_receding_horizon_spline(
     return {
         "t0_s": float(t0_s),
         "duration_s": float(t_knots[-1]),
-        "ix": ix, "iy": iy, "iz": iz, "iyaw": iyaw,
-        "vx": ix.derivative(), "vy": iy.derivative(), "vz": iz.derivative(),
+        "ix": ix,
+        "iy": iy,
+        "iz": iz,
+        "iyaw": iyaw,
+        "vx": ix.derivative(),
+        "vy": iy.derivative(),
+        "vz": iz.derivative(),
     }
 
 
@@ -216,7 +290,11 @@ def eval_horizon_setpoint_enu(
     tau = min(max((float(now_s) - float(plan["t0_s"])) + float(lead_s), 0.0), dur)
     pos_enu = [float(plan["ix"](tau)), float(plan["iy"](tau)), float(plan["iz"](tau))]
     if tau < dur - 1e-4:
-        vel_enu = [float(plan["vx"](tau)), float(plan["vy"](tau)), float(plan["vz"](tau))]
+        vel_enu = [
+            float(plan["vx"](tau)),
+            float(plan["vy"](tau)),
+            float(plan["vz"](tau)),
+        ]
     else:
         vel_enu = [0.0, 0.0, 0.0]
     y_u = float(plan["iyaw"](tau))
@@ -254,11 +332,15 @@ class InstantPolicyPilot(BasePilot):
         self.declare_parameter("mission_timeout_s", 180.0)
         self.declare_parameter("device", "auto")
 
-        ckpt_str = self.get_parameter("checkpoint_path").get_parameter_value().string_value
+        ckpt_str = (
+            self.get_parameter("checkpoint_path").get_parameter_value().string_value
+        )
         wp_str = self.get_parameter("waypoints_file").get_parameter_value().string_value
         demos_str = self.get_parameter("demos_dir").get_parameter_value().string_value
         if not ckpt_str or not wp_str:
-            self.get_logger().fatal("Debe especificar 'checkpoint_path' y 'waypoints_file'.")
+            self.get_logger().fatal(
+                "Debe especificar 'checkpoint_path' y 'waypoints_file'."
+            )
             raise SystemExit(1)
 
         wp_path = Path(wp_str).resolve()
@@ -271,25 +353,53 @@ class InstantPolicyPilot(BasePilot):
 
         dev_arg = self.get_parameter("device").get_parameter_value().string_value
         self.device = torch.device(
-            "cuda" if (dev_arg == "auto" and torch.cuda.is_available()) else ("cpu" if dev_arg == "auto" else dev_arg)
+            "cuda"
+            if (dev_arg == "auto" and torch.cuda.is_available())
+            else ("cpu" if dev_arg == "auto" else dev_arg)
         )
         self.model, ckpt_cfg = load_policy_from_checkpoint(ckpt_str, device=self.device)
 
-        n_demos_param = int(self.get_parameter("num_demos").get_parameter_value().integer_value)
-        n_demos = n_demos_param if n_demos_param > 0 else int(ckpt_cfg.get("num_demos", 2))
-        kf_str = self.get_parameter("num_keyframes").get_parameter_value().string_value.strip()
+        n_demos_param = int(
+            self.get_parameter("num_demos").get_parameter_value().integer_value
+        )
+        n_demos = (
+            n_demos_param if n_demos_param > 0 else int(ckpt_cfg.get("num_demos", 2))
+        )
+        kf_str = (
+            self.get_parameter("num_keyframes")
+            .get_parameter_value()
+            .string_value.strip()
+        )
         num_kf: Union[int, str] = (
             ("adaptive" if kf_str.lower() == "adaptive" else int(kf_str))
             if kf_str
-            else ckpt_cfg.get("num_keyframes", 10)
+            else ckpt_cfg.get("num_keyframes", 20)
         )
-        max_kf = int(ckpt_cfg.get("max_keyframes", 16))
+        max_kf = int(ckpt_cfg.get("max_keyframes", 24))
 
-        demos_root = Path(demos_str).resolve() if demos_str else (
-            wp_path.parent.parent if wp_path.parent.name.startswith("episode_") else wp_path.parent
+        demos_root = (
+            Path(demos_str).resolve()
+            if demos_str
+            else (
+                wp_path.parent.parent
+                if wp_path.parent.name.startswith("episode_")
+                else wp_path.parent
+            )
         )
-        excl_dir = wp_path.parent if wp_path.parent.name.startswith("episode_") else None
-        demos = load_demos_from_directory(demos_root, n_demos, num_kf, max_kf, exclude_ep_dir=excl_dir)
+        excl_dir = (
+            wp_path.parent if wp_path.parent.name.startswith("episode_") else None
+        )
+        demos = load_demos_from_directory(
+            demos_root,
+            n_demos,
+            num_kf,
+            max_kf,
+            horizon=self.model.horizon,
+            action_stride=self.model.action_stride,
+            num_past_poses=self.model.num_past_poses,
+            past_stride=self.model.past_stride,
+            exclude_ep_dir=excl_dir,
+        )
 
         with torch.no_grad():
             self.ctx_cache = self.model.encode_context(
@@ -298,24 +408,63 @@ class InstantPolicyPilot(BasePilot):
                 demos["demo_vel_flu"].to(self.device),
                 demos["demo_flight_state"].to(self.device),
                 demo_mask=demos["demo_mask"].to(self.device),
+                demo_past_poses_flu=demos["demo_past_poses_flu"].to(self.device),
+                demo_actions=demos["demo_actions"].to(self.device),
+                demo_arc_progress=demos["demo_arc_progress"].to(self.device),
+                demo_total_arc=demos["demo_total_arc"].to(self.device),
             )
+        self.mean_demo_arc_m = float(self.ctx_cache["mean_demo_arc_m"][0].item())
+        self._pose_history_10hz: List[torch.Tensor] = []
+        self._last_hist_sample_s = -1e9
+        self._cum_arc_m = 0.0
 
         # `landmarks` y `landing_pad` se pasan SOLO al sensor LiDAR sintético, nunca al controlador
         self.landmarks = wp_cfg.get("landmarks") or []
         self.landing_pad = wp_cfg.get("landing", None)
-        self.lidar_gen = SyntheticLidarGenerator(r_max=10.0, scale_factor=1.0, target_points=2048)
+        self.lidar_gen = SyntheticLidarGenerator(
+            r_max=10.0, scale_factor=1.0, target_points=2048
+        )
 
         sp = wp_cfg.get("start_pose") or {}
-        self.start_enu = [float(sp.get("x", 0.0)), float(sp.get("y", 0.0)), float(sp.get("z", self.TAKEOFF_DEFAULT_Z))]
+        self.start_enu = [
+            float(sp.get("x", 0.0)),
+            float(sp.get("y", 0.0)),
+            float(sp.get("z", self.TAKEOFF_DEFAULT_Z)),
+        ]
         self.start_yaw_enu = float(sp.get("yaw", 0.0))
 
-        self.t_exec = max(1, min(int(self.get_parameter("t_exec").get_parameter_value().integer_value), self.model.horizon))
-        self.ddim_steps = max(1, int(self.get_parameter("ddim_steps").get_parameter_value().integer_value))
-        self.lead_time_s = float(self.get_parameter("lead_time_s").get_parameter_value().double_value)
-        self.landing_confirm_cycles = max(1, int(self.get_parameter("landing_confirm_cycles").get_parameter_value().integer_value))
-        self.landing_persistence_s = float(self.get_parameter("landing_persistence_s").get_parameter_value().double_value)
-        self.landing_timeout_s = float(self.get_parameter("landing_timeout_s").get_parameter_value().double_value)
-        self.mission_timeout_s = float(self.get_parameter("mission_timeout_s").get_parameter_value().double_value)
+        self.t_exec = max(
+            1,
+            min(
+                int(self.get_parameter("t_exec").get_parameter_value().integer_value),
+                self.model.horizon,
+            ),
+        )
+        self.ddim_steps = max(
+            1, int(self.get_parameter("ddim_steps").get_parameter_value().integer_value)
+        )
+        self.lead_time_s = float(
+            self.get_parameter("lead_time_s").get_parameter_value().double_value
+        )
+        self.landing_confirm_cycles = max(
+            1,
+            int(
+                self.get_parameter("landing_confirm_cycles")
+                .get_parameter_value()
+                .integer_value
+            ),
+        )
+        self.landing_persistence_s = float(
+            self.get_parameter("landing_persistence_s")
+            .get_parameter_value()
+            .double_value
+        )
+        self.landing_timeout_s = float(
+            self.get_parameter("landing_timeout_s").get_parameter_value().double_value
+        )
+        self.mission_timeout_s = float(
+            self.get_parameter("mission_timeout_s").get_parameter_value().double_value
+        )
         self.dt_step = float(self.model.dt * self.model.action_stride)
         self.replan_period_s = self.t_exec * self.dt_step
 
@@ -355,7 +504,15 @@ class InstantPolicyPilot(BasePilot):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def _run_inference_worker(
-        self, snap_t_s: float, pos_enu: List[float], yaw_enu: float, vel_ned: List[float], fs_val: float, step_seed: int
+        self,
+        snap_t_s: float,
+        pos_enu: List[float],
+        yaw_enu: float,
+        vel_ned: List[float],
+        fs_val: float,
+        step_seed: int,
+        live_past: Optional[torch.Tensor],
+        live_prog: float,
     ) -> None:
         t_wall = time.perf_counter()
         try:
@@ -366,7 +523,11 @@ class InstantPolicyPilot(BasePilot):
                 as_tensor=False,
                 seed=42 + step_seed,
             )
-            live_cloud = torch.from_numpy(np.asarray(cloud_np, dtype=np.float32)).unsqueeze(0).to(self.device)
+            live_cloud = (
+                torch.from_numpy(np.asarray(cloud_np, dtype=np.float32))
+                .unsqueeze(0)
+                .to(self.device)
+            )
             live_vel = ned_vel_to_horizontal_flu(vel_ned, yaw_enu).to(self.device)
             live_fs = torch.tensor([[fs_val]], dtype=torch.float32, device=self.device)
 
@@ -376,6 +537,8 @@ class InstantPolicyPilot(BasePilot):
                 live_flight_state=live_fs,
                 ctx_cache=self.ctx_cache,
                 num_ddim_steps=self.ddim_steps,
+                live_past_poses_flu=live_past,
+                live_progress=torch.tensor([[live_prog]], device=self.device),
             )
             should_land = bool(float(fs_prob[0, : self.t_exec].mean().item()) < 0.5)
             plan = build_receding_horizon_spline(
@@ -419,20 +582,49 @@ class InstantPolicyPilot(BasePilot):
                 if math.dist(curr_enu, self.start_enu) < 0.25:
                     self.nav_state = 2
                     self.mission_start_s = now_s
-                    self.get_logger().info("start_pose alcanzada. Activando lazo cerrado Instant Policy...")
+                    self.get_logger().info(
+                        "start_pose alcanzada. Activando lazo cerrado Instant Policy..."
+                    )
 
         elif self.nav_state == 2:
-            if self.mission_start_s is not None and (now_s - self.mission_start_s) >= self.mission_timeout_s:
-                self.get_logger().error(f"Timeout de misión ({self.mission_timeout_s:.1f}s). Saliendo con error.")
+            if (
+                self.mission_start_s is not None
+                and (now_s - self.mission_start_s) >= self.mission_timeout_s
+            ):
+                self.get_logger().error(
+                    f"Timeout de misión ({self.mission_timeout_s:.1f}s). Saliendo con error."
+                )
                 self.exit_code = 1
                 self.nav_state = 5
+
+            if now_s - self._last_hist_sample_s >= self.model.dt:
+                self._last_hist_sample_s = now_s
+                pos_h = self.ned_to_gazebo(self.current_pos_ned)
+                yaw_h = self.yaw_ned_to_gazebo(self.current_heading_ned)
+                T_h = vec4_to_se3(
+                    torch.tensor(
+                        [pos_h[0], pos_h[1], pos_h[2], yaw_h], dtype=torch.float32
+                    )
+                )
+                if self._pose_history_10hz:
+                    self._cum_arc_m += float(
+                        torch.linalg.norm(
+                            T_h[:3, 3] - self._pose_history_10hz[-1][:3, 3]
+                        ).item()
+                    )
+                self._pose_history_10hz.append(T_h)
+                max_hist = self.model.num_past_poses * self.model.past_stride + 4
+                if len(self._pose_history_10hz) > max_hist:
+                    self._pose_history_10hz = self._pose_history_10hz[-max_hist:]
 
             with self._plan_lock:
                 if self._pending_should_land is not None:
                     should_land = self._pending_should_land
                     self._pending_should_land = None
                     self.curr_flight_state = 0.0 if should_land else 1.0
-                    self.landing_streak = (self.landing_streak + 1) if should_land else 0
+                    self.landing_streak = (
+                        (self.landing_streak + 1) if should_land else 0
+                    )
                     if self.landing_streak >= self.landing_confirm_cycles:
                         self.land_latch_ned = list(self.current_pos_ned)
                         self.get_logger().info(
@@ -442,21 +634,60 @@ class InstantPolicyPilot(BasePilot):
                 busy = self._infer_busy
                 active_plan = self._active_plan
 
-            if self.nav_state == 2 and (not busy) and (now_s - self._last_plan_trigger_s >= self.replan_period_s):
+            if (
+                self.nav_state == 2
+                and (not busy)
+                and (now_s - self._last_plan_trigger_s >= self.replan_period_s)
+            ):
                 with self._plan_lock:
                     self._infer_busy = True
                 self._last_plan_trigger_s = now_s
                 self.infer_step_idx += 1
                 pos_enu = self.ned_to_gazebo(self.current_pos_ned)
                 yaw_enu = self.yaw_ned_to_gazebo(self.current_heading_ned)
+
+                curr_T = vec4_to_se3(
+                    torch.tensor(
+                        [pos_enu[0], pos_enu[1], pos_enu[2], yaw_enu],
+                        dtype=torch.float32,
+                    )
+                )
+                live_past: Optional[torch.Tensor] = None
+                if self.model.num_past_poses > 0 and self._pose_history_10hz:
+                    live_past = (
+                        compute_past_poses_flu(
+                            torch.stack(self._pose_history_10hz, dim=0),
+                            curr_T,
+                            len(self._pose_history_10hz) - 1,
+                            num_past_poses=self.model.num_past_poses,
+                            past_stride=self.model.past_stride,
+                        )
+                        .unsqueeze(0)
+                        .to(self.device)
+                    )
+                live_prog = min(
+                    max(self._cum_arc_m / max(self.mean_demo_arc_m, 1.0), 0.0), 1.5
+                )
+
                 threading.Thread(
                     target=self._run_inference_worker,
-                    args=(now_s, pos_enu, yaw_enu, list(self.current_vel_ned), self.curr_flight_state, self.infer_step_idx),
+                    args=(
+                        now_s,
+                        pos_enu,
+                        yaw_enu,
+                        list(self.current_vel_ned),
+                        self.curr_flight_state,
+                        self.infer_step_idx,
+                        live_past,
+                        live_prog,
+                    ),
                     daemon=True,
                 ).start()
 
             if self.nav_state == 2 and active_plan is not None:
-                sp_enu, v_enu, y_enu = eval_horizon_setpoint_enu(active_plan, now_s, lead_s=self.lead_time_s)
+                sp_enu, v_enu, y_enu = eval_horizon_setpoint_enu(
+                    active_plan, now_s, lead_s=self.lead_time_s
+                )
                 target_ned = self.gazebo_to_ned(sp_enu)
                 vel_ff_ned = self.gazebo_to_ned(v_enu)
                 self.target_yaw_ned = self.yaw_gazebo_to_ned(y_enu)
@@ -472,8 +703,16 @@ class InstantPolicyPilot(BasePilot):
                 self.land_start_time = now_clk
             elapsed = (now_clk - self.land_start_time).nanoseconds * 1e-9
             curr_enu = self.ned_to_gazebo(self.current_pos_ned)
-            pos_age = (now_clk - self.last_pos_recv_time).nanoseconds * 1e-9 if self.last_pos_recv_time else float("inf")
-            ld_age = (now_clk - self.last_land_detected_recv_time).nanoseconds * 1e-9 if self.last_land_detected_recv_time else float("inf")
+            pos_age = (
+                (now_clk - self.last_pos_recv_time).nanoseconds * 1e-9
+                if self.last_pos_recv_time
+                else float("inf")
+            )
+            ld_age = (
+                (now_clk - self.last_land_detected_recv_time).nanoseconds * 1e-9
+                if self.last_land_detected_recv_time
+                else float("inf")
+            )
 
             ok = bool(
                 0.0 <= pos_age <= self.LANDING_MAX_POS_AGE_S
@@ -484,17 +723,23 @@ class InstantPolicyPilot(BasePilot):
             if ok:
                 if self.landed_persistence_start_time is None:
                     self.landed_persistence_start_time = now_clk
-                persisted_s = (now_clk - self.landed_persistence_start_time).nanoseconds * 1e-9
+                persisted_s = (
+                    now_clk - self.landed_persistence_start_time
+                ).nanoseconds * 1e-9
             else:
                 self.landed_persistence_start_time = None
                 persisted_s = 0.0
 
             if ok and persisted_s >= self.landing_persistence_s:
-                self.get_logger().info(f"Aterrizaje confirmado (z={curr_enu[2]:.2f}m, persisted={persisted_s:.2f}s).")
+                self.get_logger().info(
+                    f"Aterrizaje confirmado (z={curr_enu[2]:.2f}m, persisted={persisted_s:.2f}s)."
+                )
                 self.exit_code = 0
                 self.nav_state = 5
             elif elapsed >= self.landing_timeout_s:
-                self.get_logger().error(f"Timeout de aterrizaje ({elapsed:.1f}s >= {self.landing_timeout_s:.1f}s).")
+                self.get_logger().error(
+                    f"Timeout de aterrizaje ({elapsed:.1f}s >= {self.landing_timeout_s:.1f}s)."
+                )
                 self.exit_code = 1
                 self.nav_state = 5
 
@@ -504,14 +749,20 @@ class InstantPolicyPilot(BasePilot):
         self.publish_offboard_mode(use_velocity=(vel_ff_ned is not None))
         if self.nav_state < 4:
             self.publish_trajectory_setpoint(
-                target_ned[0], target_ned[1], target_ned[2], self.target_yaw_ned, velocity=vel_ff_ned
+                target_ned[0],
+                target_ned[1],
+                target_ned[2],
+                self.target_yaw_ned,
+                velocity=vel_ff_ned,
             )
         self.handle_arming()
 
 
 def main(args=None) -> None:
     if not HAS_ROS2:
-        raise RuntimeError("Ejecute source /opt/ros/jazzy/setup.bash && source ~/ros2_ws/install/setup.bash")
+        raise RuntimeError(
+            "Ejecute source /opt/ros/jazzy/setup.bash && source ~/ros2_ws/install/setup.bash"
+        )
     rclpy.init(args=args)
     node = InstantPolicyPilot()
     exit_code = 0
